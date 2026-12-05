@@ -41,6 +41,13 @@ def test_backtest_robustness():
     assert "PBO" in r.stdout
 
 
+def test_backtest_robustness_n_trials():
+    r = _run("backtest", "-s", MOMENTUM, "-d", SPY, "--robustness",
+             "--n-trials", "50", "--periods-per-year", "252")
+    assert r.returncode == 0, r.stderr
+    assert "Deflated Sharpe (50 trial(s))" in r.stdout
+
+
 def test_backtest_execution_scenarios():
     r = _run("backtest", "-s", MOMENTUM, "-d", SPY, "--execution-scenarios")
     assert r.returncode == 0

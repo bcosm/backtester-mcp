@@ -7,6 +7,8 @@ from pathlib import Path
 
 import numpy as np
 
+from backtester_mcp import __version__
+
 
 def _hash_file(path: str) -> str:
     h = hashlib.sha256()
@@ -26,7 +28,7 @@ def create_manifest(
 ) -> dict:
     manifest = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "engine_version": "0.1.0",
+        "engine_version": __version__,
         "strategy": strategy_name,
         "parameters": params,
         "data_hash": _hash_file(data_path) if Path(data_path).exists() else "unknown",

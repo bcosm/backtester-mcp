@@ -21,7 +21,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-mcp = ["mcp>=1.0"]
+# mcp 1.x (FastMCP) and 2.x (MCPServer) are both supported; see mcp_server._create_server
+mcp = ["mcp>=1.2,<3"]
 dev = ["pytest>=7.0"]
 all = ["backtester-mcp[mcp,dev]"]
 

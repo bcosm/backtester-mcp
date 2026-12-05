@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -30,20 +31,10 @@ def generate_signals(prices, fast_period=10, slow_period=50, **params):
     return signals
 """
 
-# Pre-warm JIT and import scipy before starting MCP server to avoid
-# Numba hanging on Windows when stdout is captured by subprocess, and
-# scipy writing to stdout on first import.
-_SERVER_SCRIPT = """
-import sys, os
-from backtester_mcp.engine import backtest
-import numpy as np
-prices = np.array([100.0, 101.0, 99.0, 102.0, 98.0, 97.0, 103.0])
-signals = np.array([0.0, 1.0, -1.0, 1.0, 0.0, -1.0, 1.0])
-backtest(prices, signals)
-import scipy.stats
-from backtester_mcp.mcp_server import run_server
-run_server(transport="stdio")
-"""
+# Launch the real entry point. The server warms up its native extensions
+# itself before serving (see mcp_server._warm_up); an earlier version of this
+# harness did that warm-up here, which hid a first-call hang on Windows.
+_SERVER_CMD = [PYTHON, "-m", "backtester_mcp", "serve", "--transport", "stdio"]
 
 
 class MCPClient:
@@ -51,11 +42,14 @@ class MCPClient:
 
     def __init__(self):
         self._id = 0
+        # stderr goes to a file: an undrained pipe fills up once the server
+        # logs a few tracebacks and then blocks the server process
+        self.stderr = tempfile.TemporaryFile(mode="w+")
         self.proc = subprocess.Popen(
-            [PYTHON, "-c", _SERVER_SCRIPT],
+            _SERVER_CMD,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=self.stderr,
             text=True,
             bufsize=1,
         )
@@ -128,6 +122,7 @@ class MCPClient:
             self.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+        self.stderr.close()
 
 
 @pytest.fixture(scope="module")
@@ -234,6 +229,28 @@ def test_validate_strategy_returns_verdict(mcp):
         assert mode in scenarios, f"Missing scenario: {mode}"
 
 
+def test_validate_strategy_deflates_for_n_trials(mcp):
+    """n_trials reaches the deflated Sharpe and can only lower the DSR."""
+    args = {
+        "strategy_code": MOMENTUM_CODE,
+        "data_path": DATA_PATH,
+        "params": {"fast_period": 10, "slow_period": 50},
+    }
+    one, is_error = mcp.call_tool("validate_robustness", args)
+    assert not is_error
+    many, is_error = mcp.call_tool("validate_robustness", {**args, "n_trials": 200})
+    assert not is_error
+    d1, d200 = one["deflated_sharpe"], many["deflated_sharpe"]
+    assert d1["n_trials"] == 1 and d1["expected_max_sharpe"] == 0.0
+    assert d200["n_trials"] == 200 and d200["expected_max_sharpe"] > 0
+    assert d200["dsr"] <= d1["dsr"]
+    assert d1["p_value"] == pytest.approx(1 - d1["dsr"], abs=1e-4)
+    # same Sharpe reported by every block, net of costs
+    assert one["bootstrap_sharpe"]["sharpe"] == pytest.approx(
+        one["metrics"]["sharpe"], abs=1e-3)
+    assert one["periods_per_year"] == 252
+
+
 def test_register_dataset_with_inline_csv(mcp):
     csv_text = "date,close\n"
     for i in range(100):
@@ -319,6 +336,9 @@ def test_error_missing_data_file(mcp):
     if "result" in resp:
         is_error = resp["result"].get("isError", False)
         assert is_error, "Expected isError for missing data"
+        # the agent gets the reason, not a generic failure (mcp 2.x hides it
+        # unless the tool raises ToolError)
+        assert "data file not found" in resp["result"]["content"][0]["text"]
     elif "error" in resp:
         pass
     else:
