@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.2.0 (2026-12-05)
+
+Closes the limitations listed for 0.1.1. The CLI and MCP tools now default to
+more realistic execution, so their numbers differ from 0.1.1; the library
+function `backtest()` keeps its 0.1.1 defaults.
+
+### Added
+
+- **Execution timing.** `backtest(..., execution=)` accepts `"close"` (the default,
+  as before), `"next_close"` or `"next_open"` (with `open_prices`). The CLI
+  (`--execution`) and MCP tools (`execution`) default to `"auto"`: the next bar's
+  open when the data has opens, otherwise the next bar's close.
+- **Market impact.** Square-root impact `Y * sigma * sqrt(Q / V)` on each trade
+  (`impact_coef`, `volume`), with a causal trailing 20-bar volatility and
+  participation capped at 100%. The base and conservative scenarios, and the
+  "estimated" and "conservative" fill modes, use Y = 1 and Y = 2 when the data has
+  volume.
+- **Borrow and financing.** Annual `borrow_rate` on short notional and
+  `financing_rate` on borrowed cash, accrued per bar (CLI `--borrow-rate`,
+  `--financing-rate`; MCP arguments of the same names).
+- **Block bootstrap.** `bootstrap_sharpe` defaults to the stationary bootstrap
+  (Politis & Romano 1994), with automatic block length (Politis & White 2004;
+  Patton, Politis & White 2009) via the new `optimal_block_length`. The estimator
+  matches `arch` to machine precision. Under AR(1) returns, 90% CI coverage was 86%
+  against 63% for the i.i.d. bootstrap, which is still available as `method="iid"`.
+- **PBO over the trials actually run.** `pbo_from_trials()`, CLI `--trial-params
+  FILE` and MCP `trial_params` compute CSCV PBO, and a deflated Sharpe using the
+  trials' Sharpe dispersion, over the parameter sets you tried. Perturbation PBO is
+  only a fallback, and its output is labelled `perturbation_heuristic`.
+- **Session trial accounting.** The MCP server records every strategy variant
+  evaluated on each dataset (backtest, validate, optimize, compare). The deflated
+  Sharpe uses the larger of the reported `n_trials` and that count, and warns when
+  the reported value is lower. Once the session holds two or more variants, it also
+  uses their recorded Sharpe ratios for the trial variance.
+- `optimize()` returns `trial_params` and `trial_sharpes`. Execution and cost
+  options pass through `optimize`, `walk_forward`, `perturbation_pbo`,
+  `run_execution_scenarios` and `stress_test` via `backtest_kwargs`; per-bar arrays
+  are sliced to each window.
+
+### Changed
+
+- Default CLI/MCP execution is next-bar. Use `--execution close` / `execution="close"`
+  to reproduce 0.1.1 numbers.
+- The bootstrap CI defaults to the stationary block bootstrap and reports `method`
+  and `block_length`.
+
 ## 0.1.1 (2026-12-05)
 
 A correctness release. v0.1.0's deflated Sharpe ratio was badly miscalibrated, and its

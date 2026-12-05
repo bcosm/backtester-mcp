@@ -80,8 +80,10 @@ An AI agent validates a trading strategy through these steps:
    Output: {"report_path": "report.html"}
 
 The agent uses the verdict from step 5 to decide whether to trust
-the strategy. It should pass the running count of variants it has tried as
-n_trials; without it the deflated Sharpe cannot correct for the search. A "pass" verdict means all checks cleared. A "caution"
+the strategy. The server counts every variant it backtests on a dataset in
+the session, and the deflated Sharpe never uses fewer trials than that. Work
+done outside the session should be reported with n_trials, or with
+trial_params (the parameter sets tried), which also gives a real PBO. A "pass" verdict means all checks cleared. A "caution"
 verdict lists specific reasons for concern.
 """
     print(workflow)

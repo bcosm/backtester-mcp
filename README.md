@@ -54,7 +54,7 @@ To run against a real dataset, clone the repo (`git clone https://github.com/bco
 | Setup | Often Docker, conda, or platform-specific install | `pip install` |
 | Data model | Structured data bundles or asset-class specific | Any numpy price series |
 | Overfitting detection | Walk-forward at most | PBO + Bootstrap Sharpe + DSR + Walk-Forward |
-| Execution costs | Per-asset configuration | Spread estimated from the data, 3 cost scenarios |
+| Execution costs | Per-asset configuration | Next-bar fills; spread and square-root impact estimated from the data; borrow/financing; 3 cost scenarios |
 | AI agent interface | REST API or none | Native MCP server (13 tools) |
 | Run persistence | Platform-specific | Local DuckDB registry |
 
@@ -62,10 +62,10 @@ To run against a real dataset, clone the repo (`git clone https://github.com/bco
 
 backtester-mcp runs a validation pipeline that tells you whether to trust a strategy. Every statistic is computed on returns net of fees and slippage.
 
-1. **Backtest** with proportional fees and slippage
-2. **Bootstrap Sharpe CI**: is the Sharpe distinguishable from zero?
+1. **Backtest** filled at the next bar's open, with fees, spread, square-root market impact and optional borrow/financing costs
+2. **Bootstrap Sharpe CI**: is the Sharpe distinguishable from zero? (stationary block bootstrap)
 3. **Deflated Sharpe**: does it survive non-normal returns and the number of strategies you tried?
-4. **PBO (perturbation)**: do nearby parameters work as well, or did you get lucky?
+4. **Probability of backtest overfitting**: over the parameter sets you actually tried (`trial_params`), or a perturbation check around the chosen ones
 5. **Walk-forward validation**: does the strategy hold up out of sample?
 6. **Execution scenarios**: optimistic, base, and conservative cost assumptions
 
@@ -74,7 +74,7 @@ backtester-mcp backtest -s strategies/momentum.py -d datasets/spy_daily.parquet 
   --robustness --execution-scenarios --walk-forward --n-trials 20
 ```
 
-`--n-trials` (MCP: `n_trials`) is the number of strategy variants you tried before this one. The deflated Sharpe can only correct for the trials it is told about. Leaving it at 1 means no multiple-testing correction at all.
+`--n-trials` (MCP: `n_trials`) is the number of strategy variants you tried before this one; `--trial-params FILE` (MCP: `trial_params`) passes the parameter sets themselves, which turns on a real PBO over them. The MCP server also counts every variant an agent backtests on a dataset during the session and never uses a smaller trial count than that.
 
 The methods, their assumptions and their limits are described under [Statistical methodology](#statistical-methodology).
 
@@ -95,6 +95,14 @@ backtester-mcp backtest -s strategies/momentum.py -d datasets/spy_daily.parquet 
 # Estimated fills from market data
 backtester-mcp backtest -s strategies/momentum.py -d datasets/spy_daily.parquet \
   --realistic-fills
+
+# Report PBO and a deflated Sharpe over the parameter sets you actually tried
+backtester-mcp backtest -s strategies/momentum.py -d datasets/spy_daily.parquet \
+  --robustness --trial-params tried.json   # JSON list of {"fast_period": ..., ...}
+
+# Execution timing and carry (defaults: next bar's open, no borrow/financing)
+backtester-mcp backtest -s strategies/momentum.py -d datasets/spy_daily.parquet \
+  --execution next_close --borrow-rate 0.01 --financing-rate 0.05
 
 # Optimize with Bayesian search; reports PBO and the deflated Sharpe of the best trial
 backtester-mcp optimize -s strategies/momentum.py -d datasets/spy_daily.parquet \
@@ -144,8 +152,8 @@ If your MCP client (e.g. Claude Desktop) can't find the `backtester-mcp` binary 
 | Tool | Purpose |
 |---|---|
 | `backtest_strategy` | Run a backtest (flat, estimated, or conservative fills) |
-| `validate_strategy` | Full validation pipeline with pass/caution verdict (accepts `n_trials`, `trial_sharpes`) |
-| `validate_robustness` | Bootstrap Sharpe CI + DSR + PBO (accepts `n_trials`, `trial_sharpes`) |
+| `validate_strategy` | Full validation pipeline with pass/caution verdict (accepts `n_trials`, `trial_params`, `execution`, `borrow_rate`, `financing_rate`) |
+| `validate_robustness` | Block-bootstrap Sharpe CI + DSR + PBO (same options) |
 | `optimize_parameters` | Bayesian parameter search with PBO and deflated Sharpe of the best trial |
 | `compare_strategies` | Compare multiple strategies side by side |
 | `register_dataset` | Register data from file path, CSV, or base64 |
@@ -162,17 +170,20 @@ The `validate_strategy` tool runs the full pipeline in one call and returns a st
 ```json
 {
   "verdict": "caution",
-  "reasons": ["bootstrap CI includes zero", "DSR p-value=0.9258",
-              "conservative scenario negative return", "PBO=0.84"],
-  "metrics": {"sharpe": 0.1376, "...": "..."},
+  "reasons": ["bootstrap CI includes zero", "DSR p-value=0.7217",
+              "conservative scenario negative return", "PBO=0.93"],
+  "metrics": {"sharpe": 0.1073, "...": "..."},
   "periods_per_year": 252.0,
-  "bootstrap_sharpe": {"sharpe": 0.1376, "ci_lower": -0.4543, "ci_upper": 0.7291,
-                       "ci_includes_zero": true},
-  "deflated_sharpe": {"dsr": 0.0742, "p_value": 0.9258, "z_score": -1.4455, "n_trials": 20,
-                      "expected_max_sharpe": 0.574, "skew": 0.1128, "kurtosis": 10.5815,
+  "execution": "next_open",
+  "bootstrap_sharpe": {"sharpe": 0.1073, "ci_lower": -0.364, "ci_upper": 0.5627,
+                       "ci_includes_zero": true, "method": "stationary", "block_length": 71.53},
+  "deflated_sharpe": {"dsr": 0.2783, "p_value": 0.7217, "z_score": -0.588, "n_trials": 20,
+                      "expected_max_sharpe": 0.2848, "trial_sharpe_variance_source": "trials",
+                      "n_trials_source": "reported", "skew": 0.1089, "kurtosis": 10.7557,
                       "n_returns": 2764},
-  "pbo": {"pbo": 0.8373, "...": "..."},
-  "scenarios": {"optimistic": {}, "base": {}, "conservative": {}}
+  "pbo": {"method": "perturbation_heuristic", "pbo": 0.9325, "...": "..."},
+  "scenarios": {"optimistic": {}, "base": {}, "conservative": {}},
+  "cost_model": {"method_used": "roll", "impact_model": "square_root", "...": "..."}
 }
 ```
 
@@ -191,7 +202,12 @@ The first call in a process pays for numba JIT compilation (roughly 1 to 3 secon
 
 ## Statistical methodology
 
-**Returns and costs.** `signals[i]` is a target exposure (1 = fully long, -1 = fully short, 0.5 = half long), held from the close of bar `i` to the close of bar `i + 1`. Orders fill at the close of the bar that produced the signal ("trade on close"). A signal built from `prices[: i + 1]` therefore has no look-ahead, but the fill is optimistic; lag your signals by a bar if that matters for your market. The position is rebalanced only when the signal changes. Each rebalance pays `fees + slippage` on the traded notional. Bar returns are measured on post-trade equity, so every statistic below is net of costs.
+**Execution and costs.** `signals[i]` is a target exposure (1 = fully long, -1 = fully short, 0.5 = half long) decided at the close of bar `i`. The CLI and MCP tools fill it at the **next bar's open** when the data has opens, else at the next bar's close (`execution="auto"`). `"close"`, filling at the same close the signal observed, is available but optimistic, and it remains the default of the library function `backtest()` for backward compatibility. The position is rebalanced only when the target changes. Each rebalance pays, per unit of traded notional:
+
+- `fees + slippage`;
+- square-root market impact `Y · σ · √(Q / V)` when volume is available (Almgren et al., 2005; Tóth et al., 2011). Here σ is a trailing 20-bar volatility known before the bar, V the bar's volume, Q the traded quantity capped at V, and Y = 1 in the base scenario and 2 in the conservative one. Impact grows with `initial_capital` and does not depend on bar frequency.
+
+Short positions pay `borrow_rate` and borrowed cash pays `financing_rate` (both annual, accrued per bar; default 0, since the right values depend on your broker). Bar returns are measured on post-trade equity, so every statistic below is net of every cost.
 
 **Annualization.** Sharpe, Sortino, volatility and CAGR are annualized with `periods_per_year`. The CLI and MCP tools infer it from the data's timestamps (about 252 for US equity daily bars, 8760 for 24/7 hourly bars) and fall back to 252. Override it with `--periods-per-year` or `periods_per_year`. The Sharpe ratio uses the population standard deviation. Sortino uses the target semideviation over all bars (Sortino & Price, 1994).
 
@@ -199,15 +215,24 @@ The first call in a process pays for numba JIT compilation (roughly 1 to 3 secon
 
 DSR = Φ( (SR̂ − SR₀) · √(T − 1) / √(1 − γ₃ SR̂ + (γ₄ − 1)/4 · SR̂²) )
 
-Here SR̂ is the per-bar (not annualized) Sharpe, T the number of bars, and γ₃ and γ₄ the skewness and non-excess kurtosis of the strategy's returns (Mertens, 2002). N is the number of trials (`n_trials`). σ̂(SR) is the standard deviation of the per-bar Sharpe ratios across trials: it is estimated from `trial_sharpes` when you supply them (the optimizer does this automatically) and otherwise set to its null value 1/√(T − 1). With N = 1, SR₀ = 0 and the test is a one-sided test of a positive Sharpe. The tools report `dsr` (a probability), `p_value = 1 − dsr` and `z_score`. `validate_strategy` flags p > 0.05. The implementation reproduces the worked example in the paper (SR₀ = 0.1132, DSR = 0.9004). On zero-edge noise it passes about 5% of strategies at the 5% level, as it should (`tests/test_statistics.py`). N should count *independent* trials; correlated trials overstate N and make the test conservative.
+Here SR̂ is the per-bar (not annualized) Sharpe, T the number of bars, and γ₃ and γ₄ the skewness and non-excess kurtosis of the strategy's returns (Mertens, 2002). N is the number of trials (`n_trials`). σ̂(SR) is the standard deviation of the per-bar Sharpe ratios across trials: it is estimated from `trial_sharpes` when you supply them (the optimizer does this automatically) and otherwise set to its null value 1/√(T − 1). With N = 1, SR₀ = 0 and the test is a one-sided test of a positive Sharpe. N is the larger of the reported `n_trials`, the number of `trial_params`, and the variants the MCP session has evaluated on the dataset. In the session case, the Sharpe ratios the session recorded also supply σ̂(SR). The tools report `dsr` (a probability), `p_value = 1 − dsr` and `z_score`. `validate_strategy` flags p > 0.05. The implementation reproduces the worked example in the paper (SR₀ = 0.1132, DSR = 0.9004). On zero-edge noise it passes about 5% of strategies at the 5% level, as it should (`tests/test_statistics.py`). N should count *independent* trials; correlated trials overstate N and make the test conservative.
 
-**Bootstrap Sharpe CI.** A percentile bootstrap (10,000 resamples) of the annualized Sharpe. It resamples bars i.i.d., so it ignores autocorrelation and volatility clustering, and the interval is approximate for serially dependent returns.
+**Bootstrap Sharpe CI.** A percentile CI from a stationary block bootstrap (Politis & Romano, 1994) with 10,000 resamples. The mean block length is chosen automatically (Politis & White, 2004, with the correction of Patton, Politis & White, 2009) as the larger of the estimates for the returns and for their squares, so both autocorrelation and volatility clustering are preserved. The block-length estimator matches `arch`'s implementation to machine precision. With AR(1) returns (φ = 0.5), a nominal 90% interval covered the true Sharpe 86% of the time, versus 63% for the i.i.d. bootstrap (`method="iid"`, still available). With independent returns, both covered 88%.
 
-**PBO** (Bailey, Borwein, López de Prado & Zhu, 2017). Combinatorially symmetric cross-validation: the return matrix of N trials is split into S blocks (S even), and every choice of S/2 blocks is used as in-sample with the rest out-of-sample. For each split the in-sample winner's out-of-sample relative rank ω = rank/(N + 1) gives a logit λ = ln(ω/(1 − ω)), and PBO is the fraction of splits with λ ≤ 0. Above 500 splits, a seeded random subset is used. `optimize` computes PBO over its actual trials. For a single parameterization, **perturbation PBO** runs CSCV over 20 variants jittered ±20% around the chosen parameters. That is a heuristic for parameter fragility, not the PBO of your real research process.
+**PBO** (Bailey, Borwein, López de Prado & Zhu, 2017). Combinatorially symmetric cross-validation: the return matrix of N trials is split into S blocks (S even), and every choice of S/2 blocks is used as in-sample with the rest out-of-sample. For each split the in-sample winner's out-of-sample relative rank ω = rank/(N + 1) gives a logit λ = ln(ω/(1 − ω)), and PBO is the fraction of splits with λ ≤ 0. Above 500 splits, a seeded random subset is used. PBO is computed over the trials actually run: `optimize` uses its own trials, and `validate_*` / `--trial-params` use the parameter sets you pass. Only when no trials are supplied does the pipeline fall back to **perturbation PBO**: CSCV over 20 variants jittered ±20% around the chosen parameters. Outputs label that case `perturbation_heuristic`, because it measures parameter fragility rather than the overfitting of your search.
 
 **Walk-forward.** Anchored (expanding-window) optimization: window k optimizes on all bars before test segment k and is scored on that segment alone. Test-segment signals are generated from the full history up to the segment's end and then sliced, so indicator warm-up does not eat into the test window. The output gives both the mean of per-window Sharpes and the Sharpe of the pooled out-of-sample returns.
 
-**Known limitations.** Single-asset, close-to-close simulation; no intrabar fills, borrow costs, funding or financing. Costs are proportional; there is no market-impact model in the engine. The spread estimators are rough on daily data, and the Roll estimator returns 0 when serial covariance is positive (the scenarios then fall back to a 10 bp spread). Statistical tests are only as honest as the `n_trials` you report.
+**Known limitations.**
+
+- Each backtest is one instrument at bar resolution. `backtest_portfolio` combines sleeves but does not rebalance them.
+- There are no limit orders, partial fills or intrabar paths.
+- The impact coefficient Y is an assumption of the order the literature reports, not a calibration to your market.
+- Borrow and financing rates are inputs, not estimates.
+- The spread estimators are rough on daily data. Roll returns 0 when serial covariance is positive, and the scenarios then fall back to a 10 bp spread.
+- The session trial log sees only work done through this server since it started; research done elsewhere still has to be reported via `n_trials` or `trial_params`.
+- The DSR treats trials as independent, so correlated trials make it conservative.
+- The block bootstrap still under-covers slightly in small, strongly dependent samples (86% for a nominal 90% in the test above).
 
 ## Security
 
@@ -231,9 +256,13 @@ Strategies are plain functions: `f(prices, **params) -> signals`. No class hiera
 backtester-mcp estimates trading costs from the price data itself, so it needs no per-asset configuration:
 
 - **Spread estimation**: Corwin & Schultz (2012) from high/low prices, Roll (1984) from closes
-- **Three execution scenarios**: optimistic (no costs), base (10 bp fee + half the estimated spread per side), conservative (20 bp fee + the full estimated spread per side)
+- **Market impact**: square-root model on the bar's volume and trailing volatility (see [Statistical methodology](#statistical-methodology))
+- **Three execution scenarios**:
+  - optimistic: no costs
+  - base: 10 bp fee + half the estimated spread per side, impact coefficient 1, and your borrow/financing rates
+  - conservative: every base cost doubled
 
-These are coarse, data-driven estimates for stress-testing cost sensitivity, not a fill simulator. `FillModel.fill_price` exposes an experimental square-root market-impact fill model, but the backtest engine does not use it.
+These are data-driven estimates for stress-testing cost sensitivity, not a calibrated execution simulator.
 
 ## Contributing
 
@@ -244,11 +273,16 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Release notes are in [CHANGELOG.md](CHAN
 - Bailey, D. H. & López de Prado, M. (2012). The Sharpe Ratio Efficient Frontier. *Journal of Risk* 15(2).
 - Bailey, D. H. & López de Prado, M. (2014). The Deflated Sharpe Ratio: Correcting for Selection Bias, Backtest Overfitting and Non-Normality. *Journal of Portfolio Management* 40(5).
 - Bailey, D. H., Borwein, J., López de Prado, M. & Zhu, Q. J. (2017). The Probability of Backtest Overfitting. *Journal of Computational Finance* 20(4).
+- Almgren, R., Thum, C., Hauptmann, E. & Li, H. (2005). Direct Estimation of Equity Market Impact. *Risk* 18(7).
 - Corwin, S. A. & Schultz, P. (2012). A Simple Way to Estimate Bid-Ask Spreads from Daily High and Low Prices. *Journal of Finance* 67(2).
 - Lo, A. W. (2002). The Statistics of Sharpe Ratios. *Financial Analysts Journal* 58(4).
 - Mertens, E. (2002). Comments on Variance of the IID Estimator in Lo (2002). Working paper, University of Basel.
+- Patton, A., Politis, D. N. & White, H. (2009). Correction to "Automatic Block-Length Selection for the Dependent Bootstrap". *Econometric Reviews* 28(4).
+- Politis, D. N. & Romano, J. P. (1994). The Stationary Bootstrap. *Journal of the American Statistical Association* 89(428).
+- Politis, D. N. & White, H. (2004). Automatic Block-Length Selection for the Dependent Bootstrap. *Econometric Reviews* 23(1).
 - Roll, R. (1984). A Simple Implicit Measure of the Effective Bid-Ask Spread in an Efficient Market. *Journal of Finance* 39(4).
 - Sortino, F. A. & Price, L. N. (1994). Performance Measurement in a Downside Risk Framework. *Journal of Investing* 3(3).
+- Tóth, B., Lempérière, Y., Deremble, C., de Lataillade, J., Kockelkoren, J. & Bouchaud, J.-P. (2011). Anomalous Price Impact and the Critical Nature of Liquidity in Financial Markets. *Physical Review X* 1(2).
 
 ## License
 
