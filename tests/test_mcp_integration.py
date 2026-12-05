@@ -229,26 +229,64 @@ def test_validate_strategy_returns_verdict(mcp):
         assert mode in scenarios, f"Missing scenario: {mode}"
 
 
-def test_validate_strategy_deflates_for_n_trials(mcp):
-    """n_trials reaches the deflated Sharpe and can only lower the DSR."""
-    args = {
-        "strategy_code": MOMENTUM_CODE,
-        "data_path": DATA_PATH,
+def _fresh_dataset(tmp_path):
+    """A copy of the SPY data at a new path, so the session trial log is empty."""
+    import pandas as pd
+    path = tmp_path / "spy_copy.parquet"
+    pd.read_parquet(DATA_PATH).to_parquet(path)
+    return str(path)
+
+
+def test_session_trial_accounting(mcp, tmp_path):
+    """The DSR corrects for every variant the session evaluated on the data."""
+    data = _fresh_dataset(tmp_path)
+    a = {"strategy_code": MOMENTUM_CODE, "data_path": data,
+         "params": {"fast_period": 10, "slow_period": 50}}
+
+    first, is_error = mcp.call_tool("validate_robustness", a)
+    assert not is_error
+    d = first["deflated_sharpe"]
+    assert d["n_trials"] == 1 and d["expected_max_sharpe"] == 0.0
+    assert d["p_value"] == pytest.approx(1 - d["dsr"], abs=1e-4)
+    assert first["bootstrap_sharpe"]["sharpe"] == pytest.approx(
+        first["metrics"]["sharpe"], abs=1e-3)
+    assert first["execution"] == "next_open"
+
+    # trying two more variants raises the trial count without being told
+    for fast in (5, 20):
+        _, is_error = mcp.call_tool("backtest_strategy", {
+            **a, "params": {"fast_period": fast, "slow_period": 50}})
+        assert not is_error
+    again, _ = mcp.call_tool("validate_robustness", a)
+    assert again["deflated_sharpe"]["n_trials"] == 3
+    assert again["deflated_sharpe"]["n_trials_source"] == "session"
+    assert again["deflated_sharpe"]["trial_sharpe_variance_source"] == "trials"
+    assert again["deflated_sharpe"]["dsr"] <= d["dsr"]
+
+    # an understated n_trials is overridden, with a warning
+    low, _ = mcp.call_tool("validate_robustness", {**a, "n_trials": 1})
+    assert low["deflated_sharpe"]["n_trials"] == 3
+    assert any("n_trials=1" in w for w in low["warnings"])
+
+    many, _ = mcp.call_tool("validate_robustness", {**a, "n_trials": 200})
+    assert many["deflated_sharpe"]["n_trials"] == 200
+
+
+def test_trial_params_give_real_pbo(mcp, tmp_path):
+    data = _fresh_dataset(tmp_path)
+    tried = [{"fast_period": f, "slow_period": s}
+             for f in (5, 10, 20) for s in (50, 100)]
+    out, is_error = mcp.call_tool("validate_robustness", {
+        "strategy_code": MOMENTUM_CODE, "data_path": data,
         "params": {"fast_period": 10, "slow_period": 50},
-    }
-    one, is_error = mcp.call_tool("validate_robustness", args)
-    assert not is_error
-    many, is_error = mcp.call_tool("validate_robustness", {**args, "n_trials": 200})
-    assert not is_error
-    d1, d200 = one["deflated_sharpe"], many["deflated_sharpe"]
-    assert d1["n_trials"] == 1 and d1["expected_max_sharpe"] == 0.0
-    assert d200["n_trials"] == 200 and d200["expected_max_sharpe"] > 0
-    assert d200["dsr"] <= d1["dsr"]
-    assert d1["p_value"] == pytest.approx(1 - d1["dsr"], abs=1e-4)
-    # same Sharpe reported by every block, net of costs
-    assert one["bootstrap_sharpe"]["sharpe"] == pytest.approx(
-        one["metrics"]["sharpe"], abs=1e-3)
-    assert one["periods_per_year"] == 252
+        "trial_params": tried,
+    })
+    assert not is_error, out
+    assert out["pbo"]["method"] == "cscv_over_trial_params"
+    assert out["pbo"]["n_trials"] == 6
+    assert 0.0 <= out["pbo"]["pbo"] <= 1.0
+    assert out["deflated_sharpe"]["n_trials"] == 6
+    assert out["bootstrap_sharpe"]["method"] == "stationary"
 
 
 def test_register_dataset_with_inline_csv(mcp):

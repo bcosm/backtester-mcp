@@ -47,6 +47,57 @@ def _load_prices(data_path: str, periods_per_year: float | None):
     return arrays, ppy
 
 
+class TrialLog:
+    """Strategy variants evaluated on each dataset during this server session.
+
+    Every tool that backtests a variant records it here, so the deflated
+    Sharpe can correct for the search the agent actually ran instead of
+    relying on a self-reported trial count. A variant is identified by its
+    code and parameters; re-running the same variant does not add a trial.
+    The log lives in memory and is reset when the server restarts.
+    """
+
+    def __init__(self):
+        self._log: dict[str, dict[str, float]] = {}
+
+    @staticmethod
+    def _dataset_key(data_path: str) -> str:
+        p = Path(data_path)
+        return str(p.resolve()) if p.exists() else data_path.strip()
+
+    def record(self, data_path: str, code: str, params: dict | None,
+               sharpe: float) -> None:
+        import hashlib
+        variant = hashlib.sha256(
+            (code + json.dumps(params or {}, sort_keys=True, default=str)).encode()
+        ).hexdigest()
+        self._log.setdefault(self._dataset_key(data_path), {})[variant] = float(sharpe)
+
+    def sharpes(self, data_path: str) -> list[float]:
+        return list(self._log.get(self._dataset_key(data_path), {}).values())
+
+
+def _resolve_trials(log: TrialLog, data_path: str, n_trials: int | None,
+                    trial_sharpes: list | None, warnings: list):
+    """Trial count and trial Sharpes for the deflated Sharpe ratio.
+
+    Uses the larger of the reported ``n_trials`` and the variants this
+    session has evaluated on the dataset. Trial Sharpes come from the caller
+    if given, else from the session log once it holds two or more variants.
+    """
+    session = log.sharpes(data_path)
+    reported = int(n_trials) if n_trials else 1
+    n = max(reported, len(session), 1)
+    if n_trials and reported < len(session):
+        warnings.append(
+            f"n_trials={reported} is below the {len(session)} variants evaluated on "
+            f"this dataset in this session; using {len(session)}")
+    source = "reported" if reported >= len(session) else "session"
+    if trial_sharpes is None and len(session) >= 2:
+        trial_sharpes = session
+    return n, trial_sharpes, source
+
+
 def _sharpe_validation(returns: np.ndarray, n_trials: int,
                        trial_sharpes: list | None, ppy: float):
     """Bootstrap CI and deflated Sharpe on the net-of-cost bar returns."""
@@ -57,7 +108,8 @@ def _sharpe_validation(returns: np.ndarray, n_trials: int,
         returns, n_trials=n_trials, trial_sharpes=trial_sharpes,
         periods_per_year=ppy,
     )
-    bs_out = {k: bs[k] for k in ("sharpe", "ci_lower", "ci_upper", "ci_includes_zero")}
+    bs_out = {k: bs[k] for k in ("sharpe", "ci_lower", "ci_upper", "ci_includes_zero",
+                                 "method", "block_length")}
     dsr_out = {
         "dsr": dsr["dsr"],
         "p_value": dsr["p_value"],
@@ -161,116 +213,177 @@ def run_server(transport: str = "stdio"):
                 raise ToolError(f"{type(exc).__name__}: {exc}") from exc
         return mcp.tool()(wrapper)
 
+    trials = TrialLog()
+
+    def _run(code: str, data_path: str, params: dict | None,
+             periods_per_year: float | None, execution: str,
+             borrow_rate: float, financing_rate: float, use_defaults: bool = True):
+        """Load data, build the strategy and its backtest settings."""
+        from backtester_mcp.engine import execution_kwargs
+
+        arrays, ppy = _load_prices(data_path, periods_per_year)
+        mod = _strategy_from_code(code)
+        p = params or (getattr(mod, "DEFAULT_PARAMS", {}) if use_defaults else {})
+        kw = execution_kwargs(arrays, execution, borrow_rate, financing_rate)
+        kw["periods_per_year"] = ppy
+        return arrays, ppy, mod, p, kw
+
     @tool
     def backtest_strategy(strategy_code: str, data_path: str,
                           params: dict = None,
                           fill_mode: str = "flat",
-                          periods_per_year: float = None) -> str:
-        """Run a backtest and return metrics (all net of transaction costs).
+                          periods_per_year: float = None,
+                          execution: str = "auto",
+                          borrow_rate: float = 0.0,
+                          financing_rate: float = 0.0) -> str:
+        """Run a backtest and return metrics (all net of every cost).
 
         fill_mode: "flat" (10 bp fee + 5 bp slippage per side), "estimated"
-                   (10 bp fee + half the spread estimated from the data),
-                   "conservative" (20 bp fee + the full estimated spread).
+                   (10 bp fee + half the spread estimated from the data +
+                   square-root market impact if the data has volume),
+                   "conservative" (double the estimated costs).
+        execution: "auto" (next bar's open if the data has opens, else next
+                   bar's close), "next_open", "next_close" or "close" (same
+                   bar's close, optimistic).
+        borrow_rate / financing_rate: annual rates charged on short notional
+                   and on borrowed cash (leverage above 100%).
         periods_per_year: bars per year for annualization; inferred from the
                    data's timestamps when omitted (252 if there are none).
         """
         from backtester_mcp.engine import backtest
+        from backtester_mcp.sensitivity import cost_scenarios
 
-        arrays, ppy = _load_prices(data_path, periods_per_year)
+        arrays, ppy, mod, p, kw = _run(strategy_code, data_path, params,
+                                       periods_per_year, execution, borrow_rate,
+                                       financing_rate, use_defaults=False)
         prices = arrays["close"]
-        mod = _strategy_from_code(strategy_code)
-        signals = mod.generate_signals(prices, **(params or {}))
+        signals = mod.generate_signals(prices, **p)
 
         warnings = []
         if fill_mode in ("estimated", "conservative"):
-            from backtester_mcp.orderbook import FillModel
-            fm = FillModel(prices, high=arrays.get("high"),
-                           low=arrays.get("low"), volume=arrays.get("volume"))
-            if fill_mode == "estimated":
-                result = backtest(prices, signals, fees=0.001,
-                                  slippage=fm.spread / 2, periods_per_year=ppy)
-            else:
-                result = backtest(prices, signals, fees=0.002,
-                                  slippage=fm.spread, periods_per_year=ppy)
+            scen, _ = cost_scenarios(prices, arrays.get("high"), arrays.get("low"),
+                                     arrays.get("volume"), borrow_rate, financing_rate)
+            costs = scen["base" if fill_mode == "estimated" else "conservative"]
+            run_kw = {**kw, **costs}
         else:
             if fill_mode != "flat":
                 warnings.append(f"unknown fill_mode '{fill_mode}', used 'flat'")
-            result = backtest(prices, signals, periods_per_year=ppy)
+            run_kw = kw
+        result = backtest(prices, signals, **run_kw)
+        trials.record(data_path, strategy_code, p, result.metrics["sharpe"])
 
         return _make_response({"metrics": result.metrics,
-                               "periods_per_year": ppy}, warnings)
+                               "periods_per_year": ppy,
+                               "execution": kw["execution"]}, warnings)
+
+    def _validate(strategy_code, data_path, params, n_trials, trial_sharpes,
+                  trial_params, periods_per_year, execution, borrow_rate,
+                  financing_rate):
+        """Shared core of validate_robustness and validate_strategy."""
+        from backtester_mcp.engine import backtest
+        from backtester_mcp.robustness import pbo_from_trials, perturbation_pbo
+
+        arrays, ppy, mod, p, kw = _run(strategy_code, data_path, params,
+                                       periods_per_year, execution, borrow_rate,
+                                       financing_rate)
+        prices = arrays["close"]
+        signals = mod.generate_signals(prices, **p)
+        result = backtest(prices, signals, **kw)
+        trials.record(data_path, strategy_code, p, result.metrics["sharpe"])
+
+        warnings = []
+        pbo_out = None
+        if trial_params:
+            tp = [dict(t) for t in trial_params]
+            if p not in tp:
+                tp.append(dict(p))
+            search = pbo_from_trials(mod.generate_signals, prices, tp,
+                                     selected=tp.index(p), backtest_kwargs=kw)
+            for t, sr in zip(tp, search["trial_sharpes"]):
+                trials.record(data_path, strategy_code, t, sr)
+            pbo_out = {"method": "cscv_over_trial_params", "pbo": search["pbo"],
+                       "n_trials": search["n_trials"],
+                       "n_combinations": search["n_combinations"]}
+            if trial_sharpes is None:
+                trial_sharpes = search["trial_sharpes"]
+        elif p:
+            ppbo = perturbation_pbo(mod.generate_signals, prices, p,
+                                    backtest_kwargs=kw)
+            pbo_out = {"method": "perturbation_heuristic", **ppbo}
+
+        n, ts, source = _resolve_trials(trials, data_path, n_trials,
+                                        trial_sharpes, warnings)
+        if trial_params:
+            n = max(n, len(trial_params))
+        bs, dsr = _sharpe_validation(result.returns[1:], n, ts, ppy)
+        dsr["n_trials_source"] = source
+        return arrays, ppy, mod, p, kw, signals, result, bs, dsr, pbo_out, warnings
 
     @tool
     def validate_robustness(strategy_code: str, data_path: str,
-                            params: dict = None, n_trials: int = 1,
+                            params: dict = None, n_trials: int = None,
                             trial_sharpes: list[float] = None,
-                            periods_per_year: float = None) -> str:
-        """Run bootstrap Sharpe CI + deflated Sharpe + perturbation PBO.
+                            trial_params: list[dict] = None,
+                            periods_per_year: float = None,
+                            execution: str = "auto",
+                            borrow_rate: float = 0.0,
+                            financing_rate: float = 0.0) -> str:
+        """Run block-bootstrap Sharpe CI + deflated Sharpe + PBO.
 
-        All statistics use net-of-cost returns. n_trials: how many strategy
-        variants you tried before this one (the deflated Sharpe corrects for
-        that many trials; 1 means no multiple-testing correction).
-        trial_sharpes: optional annualized Sharpe ratios of all those trials,
-        used for the across-trial variance. periods_per_year: inferred from
-        the data when omitted.
+        All statistics use net-of-cost returns. The deflated Sharpe corrects
+        for the larger of n_trials (variants you tried) and the variants this
+        server session has already evaluated on this dataset. trial_params:
+        the parameter sets you actually tried; when given, PBO is the real
+        CSCV PBO over them and their Sharpe dispersion feeds the deflated
+        Sharpe. Otherwise PBO is a perturbation heuristic around params.
+        trial_sharpes: optional annualized Sharpe ratios of your trials.
+        execution / borrow_rate / financing_rate / periods_per_year: as in
+        backtest_strategy.
         """
-        from backtester_mcp.engine import backtest
-        from backtester_mcp.robustness import perturbation_pbo
-
-        arrays, ppy = _load_prices(data_path, periods_per_year)
-        prices = arrays["close"]
-        mod = _strategy_from_code(strategy_code)
-        p = params or getattr(mod, "DEFAULT_PARAMS", {})
-        signals = mod.generate_signals(prices, **p)
-        result = backtest(prices, signals, periods_per_year=ppy)
-        bs_out, dsr_out = _sharpe_validation(result.returns[1:], n_trials,
-                                             trial_sharpes, ppy)
-
+        (_, ppy, _, _, kw, _, result, bs, dsr, pbo_out,
+         warnings) = _validate(strategy_code, data_path, params, n_trials,
+                               trial_sharpes, trial_params, periods_per_year,
+                               execution, borrow_rate, financing_rate)
         out = {
-            "bootstrap_sharpe": bs_out,
-            "deflated_sharpe": dsr_out,
+            "bootstrap_sharpe": bs,
+            "deflated_sharpe": dsr,
             "metrics": result.metrics,
             "periods_per_year": ppy,
+            "execution": kw["execution"],
         }
-
-        if p:
-            ppbo = perturbation_pbo(mod.generate_signals, prices, p)
-            out["pbo"] = ppbo
-
-        return _make_response(out)
+        if pbo_out is not None:
+            out["pbo"] = pbo_out
+        return _make_response(out, warnings)
 
     @tool
     def validate_strategy(strategy_code: str, data_path: str,
                           params: dict = None,
                           param_space: dict = None,
-                          n_trials: int = 1,
+                          n_trials: int = None,
                           trial_sharpes: list[float] = None,
-                          periods_per_year: float = None) -> str:
+                          trial_params: list[dict] = None,
+                          periods_per_year: float = None,
+                          execution: str = "auto",
+                          borrow_rate: float = 0.0,
+                          financing_rate: float = 0.0) -> str:
         """Full validation pipeline: backtest + robustness + PBO + scenarios.
 
         Returns verdict "pass" only if every check passes. All statistics use
-        net-of-cost returns. n_trials: how many strategy variants you tried
-        (deflated Sharpe multiple-testing correction; be honest, 1 means none).
-        trial_sharpes: optional annualized Sharpe ratios of those trials.
-        periods_per_year: inferred from the data when omitted.
+        net-of-cost returns. Trial accounting, trial_params, execution and
+        the cost arguments work as in validate_robustness.
+        param_space ({"name": [low, high]}) adds walk-forward validation.
         """
-        from backtester_mcp.engine import backtest
-        from backtester_mcp.robustness import perturbation_pbo
         from backtester_mcp.sensitivity import run_execution_scenarios
 
-        arrays, ppy = _load_prices(data_path, periods_per_year)
+        (arrays, ppy, mod, p, kw, signals, result, bs, dsr, pbo_out,
+         warnings) = _validate(strategy_code, data_path, params, n_trials,
+                               trial_sharpes, trial_params, periods_per_year,
+                               execution, borrow_rate, financing_rate)
         prices = arrays["close"]
-        mod = _strategy_from_code(strategy_code)
-        p = params or getattr(mod, "DEFAULT_PARAMS", {})
-        signals = mod.generate_signals(prices, **p)
-        result = backtest(prices, signals, periods_per_year=ppy)
-
-        bs, dsr = _sharpe_validation(result.returns[1:], n_trials,
-                                     trial_sharpes, ppy)
         scenarios = run_execution_scenarios(
             prices, signals, high=arrays.get("high"),
             low=arrays.get("low"), volume=arrays.get("volume"),
-            periods_per_year=ppy,
+            periods_per_year=ppy, backtest_kwargs=kw,
         )
 
         reasons = []
@@ -280,12 +393,8 @@ def run_server(transport: str = "stdio"):
             reasons.append(f"DSR p-value={dsr['p_value']:.4f}")
         if scenarios["conservative"]["total_return"] < 0:
             reasons.append("conservative scenario negative return")
-
-        pbo_out = None
-        if p:
-            pbo_out = perturbation_pbo(mod.generate_signals, prices, p)
-            if pbo_out.get("pbo") is not None and pbo_out["pbo"] > 0.5:
-                reasons.append(f"PBO={pbo_out['pbo']:.2f}")
+        if pbo_out and pbo_out.get("pbo") is not None and pbo_out["pbo"] > 0.5:
+            reasons.append(f"PBO={pbo_out['pbo']:.2f}")
 
         wf_out = None
         if param_space:
@@ -293,7 +402,7 @@ def run_server(transport: str = "stdio"):
             space = {k: tuple(v) for k, v in param_space.items()}
             wf_out = walk_forward(mod.generate_signals, prices, space,
                                   n_windows=3, n_trials=20,
-                                  periods_per_year=ppy)
+                                  periods_per_year=ppy, backtest_kwargs=kw)
             if wf_out["stability_score"] < 0.5:
                 reasons.append("walk-forward stability < 50%")
 
@@ -304,53 +413,69 @@ def run_server(transport: str = "stdio"):
             "reasons": reasons,
             "metrics": result.metrics,
             "periods_per_year": ppy,
+            "execution": kw["execution"],
             "bootstrap_sharpe": bs,
             "deflated_sharpe": dsr,
             "pbo": pbo_out,
             "walk_forward": wf_out,
             "scenarios": {k: v for k, v in scenarios.items()
                           if k != "fill_summary"},
-        })
+            "cost_model": scenarios["fill_summary"],
+        }, warnings)
 
     @tool
     def optimize_parameters(strategy_code: str, data_path: str,
                             param_space: dict, n_trials: int = 100,
-                            periods_per_year: float = None) -> str:
+                            periods_per_year: float = None,
+                            execution: str = "auto",
+                            borrow_rate: float = 0.0,
+                            financing_rate: float = 0.0) -> str:
         """Optimize strategy parameters; return best params, PBO and deflated Sharpe.
 
         param_space: {"name": [low, high]} (int bounds sample integers).
-        The deflated Sharpe of the best trial is corrected for all n_trials.
+        PBO is CSCV over all trials; the deflated Sharpe of the best trial is
+        corrected for all of them. Every trial is added to this session's
+        trial count for the dataset.
         """
         from backtester_mcp.optimize import optimize
 
-        arrays, ppy = _load_prices(data_path, periods_per_year)
+        arrays, ppy, mod, _, kw = _run(strategy_code, data_path, None,
+                                       periods_per_year, execution, borrow_rate,
+                                       financing_rate, use_defaults=False)
         prices = arrays["close"]
-        mod = _strategy_from_code(strategy_code)
-
         space = {k: tuple(v) for k, v in param_space.items()}
+        bt_kw = {k: v for k, v in kw.items() if k != "periods_per_year"}
         result = optimize(mod.generate_signals, prices, space,
-                          n_trials=n_trials, periods_per_year=ppy)
+                          n_trials=n_trials, periods_per_year=ppy,
+                          backtest_kwargs=bt_kw)
+        for t, sr in zip(result["trial_params"], result["trial_sharpes"]):
+            trials.record(data_path, strategy_code, t, sr)
 
-        out = {k: v for k, v in result.items() if k != "logits"}
+        out = {k: v for k, v in result.items()
+               if k not in ("logits", "trial_params", "trial_sharpes")}
         out["periods_per_year"] = ppy
+        out["execution"] = kw["execution"]
         return _make_response(out)
 
     @tool
-    def compare_strategies(strategies: list[dict]) -> str:
+    def compare_strategies(strategies: list[dict],
+                           execution: str = "auto") -> str:
         """Compare multiple strategies. Each dict: {code, data_path, params}.
 
-        Note: picking the best of several strategies is itself multiple
-        testing; pass the number compared as n_trials to validate_strategy.
+        Every strategy compared counts as a trial on its dataset for later
+        validate_* calls in this session.
         """
         from backtester_mcp.engine import backtest
 
         results = []
         for i, s in enumerate(strategies):
-            arrays, ppy = _load_prices(s["data_path"], s.get("periods_per_year"))
+            arrays, ppy, mod, p, kw = _run(s["code"], s["data_path"], s.get("params"),
+                                           s.get("periods_per_year"), execution,
+                                           0.0, 0.0, use_defaults=False)
             prices = arrays["close"]
-            mod = _strategy_from_code(s["code"])
-            signals = mod.generate_signals(prices, **(s.get("params") or {}))
-            r = backtest(prices, signals, periods_per_year=ppy)
+            signals = mod.generate_signals(prices, **p)
+            r = backtest(prices, signals, **kw)
+            trials.record(s["data_path"], s["code"], p, r.metrics["sharpe"])
             results.append({"strategy_index": i, "metrics": r.metrics})
 
         results.sort(key=lambda x: x["metrics"]["sharpe"], reverse=True)

@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from backtester_mcp.data import load, to_arrays, infer_periods_per_year
-from backtester_mcp.engine import backtest
+from backtester_mcp.engine import backtest, execution_kwargs
 from backtester_mcp.manifest import create_manifest, save_manifest
 
 
@@ -118,24 +118,28 @@ def cmd_backtest(args):
     if args.params_json:
         params.update(json.loads(args.params_json))
 
+    exec_kw = execution_kwargs(arrays, args.execution, args.borrow_rate,
+                               args.financing_rate)
+    kw = {**exec_kw, "periods_per_year": ppy}
     signals = mod.generate_signals(prices, **params)
-    result = backtest(prices, signals, periods_per_year=ppy)
+    result = backtest(prices, signals, **kw)
 
     print(f"\n{'='*40}")
     print(f"  Strategy: {Path(args.strategy).stem}")
     print(f"  Data: {args.data} ({len(prices)} bars, {ppy:g} bars/year)")
-    print("  Metrics are net of fees and slippage")
+    print(f"  Execution: {exec_kw['execution']}; metrics are net of all costs")
     print(f"{'='*40}")
     _print_metrics(result.metrics)
 
     if args.realistic_fills:
-        from backtester_mcp.orderbook import FillModel
-        fm = FillModel(prices, high=arrays.get("high"),
-                       low=arrays.get("low"), volume=arrays.get("volume"))
+        from backtester_mcp.sensitivity import cost_scenarios
+        scen, fm = cost_scenarios(prices, arrays.get("high"), arrays.get("low"),
+                                  arrays.get("volume"), args.borrow_rate,
+                                  args.financing_rate)
         print(f"\n  Fill model: {fm.method_used}")
         print(f"  Estimated spread: {fm.spread:.6f}")
-        fill_result = backtest(prices, signals, fees=0.001,
-                                slippage=fm.spread / 2, periods_per_year=ppy)
+        print(f"  Market impact coefficient: {scen['base'].get('impact_coef', 0):g}")
+        fill_result = backtest(prices, signals, **{**kw, **scen["base"]})
         print(f"\n  With estimated fills:")
         _print_metrics(fill_result.metrics)
 
@@ -144,7 +148,7 @@ def cmd_backtest(args):
         scenarios = run_execution_scenarios(
             prices, signals, high=arrays.get("high"),
             low=arrays.get("low"), volume=arrays.get("volume"),
-            periods_per_year=ppy,
+            periods_per_year=ppy, backtest_kwargs=exec_kw,
         )
         print(f"\n  Execution Scenarios:")
         _print_scenario_table(scenarios)
@@ -153,30 +157,51 @@ def cmd_backtest(args):
     robustness_out = {}
     if args.robustness:
         from backtester_mcp.robustness import (
-            bootstrap_sharpe, deflated_sharpe_from_returns, perturbation_pbo,
+            bootstrap_sharpe, deflated_sharpe_from_returns, pbo_from_trials,
+            perturbation_pbo,
         )
         bs = bootstrap_sharpe(result.returns[1:], periods_per_year=ppy)
         robustness_out["bootstrap"] = bs
-        print(f"\n  Bootstrap Sharpe 95% CI: [{bs['ci_lower']:.4f}, {bs['ci_upper']:.4f}]")
+        print(f"\n  Bootstrap Sharpe 95% CI: [{bs['ci_lower']:.4f}, {bs['ci_upper']:.4f}]"
+              f"  (stationary bootstrap, mean block {bs['block_length']:g} bars)")
         if bs["ci_includes_zero"]:
             print("  ** CI includes zero: edge may not be statistically significant")
 
+        search = None
+        n_trials, trial_sharpes = args.n_trials, None
+        if args.trial_params:
+            with open(args.trial_params) as f:
+                tp = [dict(t) for t in json.load(f)]
+            if params not in tp:
+                tp.append(dict(params))
+            search = pbo_from_trials(mod.generate_signals, prices, tp,
+                                     selected=tp.index(params), backtest_kwargs=kw)
+            n_trials = max(n_trials, search["n_trials"])
+            trial_sharpes = search["trial_sharpes"]
         dsr = deflated_sharpe_from_returns(
-            result.returns[1:], n_trials=args.n_trials, periods_per_year=ppy,
+            result.returns[1:], n_trials=n_trials, trial_sharpes=trial_sharpes,
+            periods_per_year=ppy,
         )
         robustness_out["deflated_sharpe"] = dsr
         print(f"  Deflated Sharpe ({dsr['n_strategies']} trial(s)): "
               f"DSR={dsr['dsr']:.4f}  p-value={dsr['p_value']:.4f}  "
               f"benchmark Sharpe={dsr['expected_max_sharpe_annualized']:.4f}")
-        if args.n_trials == 1:
-            print("  (no multiple-testing correction: pass --n-trials N if you "
-                  "tried N variants)")
+        if n_trials == 1:
+            print("  (no multiple-testing correction: pass --n-trials N or "
+                  "--trial-params FILE for the variants you tried)")
 
-        if params:
-            ppbo = perturbation_pbo(mod.generate_signals, prices, params)
-            robustness_out["pbo"] = ppbo
+        if search is not None:
+            robustness_out["pbo"] = {"method": "cscv_over_trial_params", **search}
+            print(f"  PBO (CSCV over {search['n_trials']} trial parameter sets): "
+                  f"{search['pbo']:.4f}")
+            if search["pbo"] > 0.5:
+                print("  ** High PBO: the selection process is likely overfit")
+        elif params:
+            ppbo = perturbation_pbo(mod.generate_signals, prices, params,
+                                    backtest_kwargs=kw)
+            robustness_out["pbo"] = {"method": "perturbation_heuristic", **ppbo}
             if ppbo.get("pbo") is not None:
-                print(f"  PBO (param perturbation): {ppbo['pbo']:.4f}")
+                print(f"  PBO (param perturbation heuristic): {ppbo['pbo']:.4f}")
                 if ppbo["pbo"] > 0.5:
                     print("  ** High PBO — parameterization may be overfit")
             elif "warning" in ppbo:
@@ -189,7 +214,8 @@ def cmd_backtest(args):
         if default_params:
             wf = walk_forward(mod.generate_signals, prices,
                               _wf_param_space(default_params),
-                              n_windows=3, n_trials=20, periods_per_year=ppy)
+                              n_windows=3, n_trials=20, periods_per_year=ppy,
+                              backtest_kwargs=exec_kw)
             robustness_out["walk_forward"] = wf
             print(f"\n  Walk-Forward ({len(wf['windows'])} windows):")
             print(f"  Mean OOS Sharpe: {wf['aggregate_oos_sharpe']:.4f}  "
@@ -234,6 +260,7 @@ def cmd_backtest(args):
         print(f"\n  Run saved: {run_id}")
 
     args._ppy = ppy
+    args._exec_kw = exec_kw
     args._robustness_out = robustness_out
     return result, manifest
 
@@ -247,6 +274,8 @@ def cmd_optimize(args):
         sys.exit(1)
 
     ppy = _resolve_ppy(args, df)
+    exec_kw = execution_kwargs(arrays, args.execution, args.borrow_rate,
+                               args.financing_rate)
     mod = _load_strategy(args.strategy)
     param_space = {}
     for p in args.param:
@@ -260,6 +289,7 @@ def cmd_optimize(args):
         param_space=param_space,
         n_trials=args.trials,
         periods_per_year=ppy,
+        backtest_kwargs=exec_kw,
     )
 
     print(f"\n  Best params: {result['best_params']}")
@@ -304,7 +334,7 @@ def cmd_report(args):
         scenarios = run_execution_scenarios(
             prices, signals, high=arrays.get("high"),
             low=arrays.get("low"), volume=arrays.get("volume"),
-            periods_per_year=ppy,
+            periods_per_year=ppy, backtest_kwargs=args._exec_kw,
         )
 
     html = generate_report(
@@ -386,6 +416,22 @@ def _add_stats_args(p):
     p.add_argument("--periods-per-year", type=float, default=None,
                    help="bars per year for annualization (default: inferred "
                         "from timestamps, else 252)")
+    p.add_argument("--trial-params", default=None, metavar="FILE",
+                   help="JSON list of the parameter sets you tried; enables "
+                        "CSCV PBO over them and sets the DSR trial count")
+    _add_execution_args(p)
+
+
+def _add_execution_args(p):
+    p.add_argument("--execution", default="auto",
+                   choices=["auto", "next_open", "next_close", "close"],
+                   help="when signals trade: auto = next bar's open if the data "
+                        "has opens, else next bar's close (default); close = the "
+                        "signal bar's own close (optimistic)")
+    p.add_argument("--borrow-rate", type=float, default=0.0,
+                   help="annual borrow fee on short notional (e.g. 0.01)")
+    p.add_argument("--financing-rate", type=float, default=0.0,
+                   help="annual rate on borrowed cash for >100%% long exposure")
 
 
 def main():
@@ -427,6 +473,7 @@ def main():
     opt.add_argument("--periods-per-year", type=float, default=None,
                      help="bars per year for annualization (default: inferred "
                           "from timestamps, else 252)")
+    _add_execution_args(opt)
 
     # report
     rpt = sub.add_parser("report", help="generate HTML report")
