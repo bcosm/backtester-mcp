@@ -65,12 +65,17 @@ def _synthetic_equity(name: str, n: int, start_price: float) -> pd.DataFrame:
 def generate_kalshi():
     """Generate synthetic prediction market binary contract data.
 
-    Simulates a contract that resolves to 0 or 1, with price mean-reverting
-    toward the eventual outcome as expiration approaches.
+    Simulates contracts that resolve to 0 or 1, with price mean-reverting
+    toward the eventual outcome as expiration approaches. Contracts are laid
+    end to end in time (each starts the hour after the previous one expires)
+    and tagged with ``contract_id``; the price jumps back to ~0.5 at each
+    rollover, so backtest one contract at a time, e.g.
+    ``load("SELECT * FROM 'datasets/synthetic_kalshi.parquet' WHERE contract_id = 0")``.
     """
     rng = np.random.default_rng(123)
     n_contracts = 5
     rows = []
+    start = pd.Timestamp("2025-01-01")
 
     for contract_id in range(n_contracts):
         n_hours = rng.integers(100, 500)
@@ -87,10 +92,12 @@ def generate_kalshi():
 
             volume = int(rng.exponential(500) + 10)
             rows.append({
-                "timestamp": pd.Timestamp("2025-01-01") + pd.Timedelta(hours=t),
+                "timestamp": start + pd.Timedelta(hours=t),
+                "contract_id": contract_id,
                 "price": round(price, 4),
                 "volume": volume,
             })
+        start += pd.Timedelta(hours=int(n_hours))
 
     df = pd.DataFrame(rows).set_index("timestamp")
     return df
