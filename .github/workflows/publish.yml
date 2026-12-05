@@ -1,0 +1,40 @@
+name: publish
+
+# Manually triggered: builds the selected ref (e.g. tag v0.1.1) and uploads it
+# to PyPI with Trusted Publishing (OIDC), so no API token is stored anywhere.
+# One-time setup on PyPI: project backtester-mcp > Publishing > add a GitHub
+# publisher with owner bcosm, repository backtester-mcp, workflow publish.yml,
+# environment pypi.
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build and check
+        run: |
+          pip install build twine
+          python -m build
+          twine check --strict dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
