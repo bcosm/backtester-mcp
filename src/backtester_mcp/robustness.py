@@ -71,24 +71,107 @@ def pbo(returns_matrix: np.ndarray, n_splits: int = 16,
     }
 
 
+def optimal_block_length(x: np.ndarray) -> float:
+    """Expected block length for the stationary bootstrap (Politis & White 2004).
+
+    Uses the Patton, Politis & White (2009) correction and follows the
+    conventions of their reference code (the same estimator as
+    ``arch.bootstrap.optimal_block_length``): autocorrelations are tested
+    against 2 * sqrt(log10(n) / n), a flat-top lag window of width 2 * m is
+    applied, and the result is capped at min(3 * sqrt(n), n / 3). Returns at
+    least 1 (1 = no serial dependence detected, i.e. the i.i.d. bootstrap).
+    """
+    x = np.asarray(x, dtype=np.float64)
+    n = len(x)
+    if n < 4:
+        return 1.0
+    eps = x - x.mean()
+    b_max = np.ceil(min(3 * np.sqrt(n), n / 3))
+    kn = max(5, int(np.log10(n)))
+    m_max = int(np.ceil(np.sqrt(n))) + kn
+    cv = 2 * np.sqrt(np.log10(n) / n)
+    acv = np.zeros(m_max + 1)
+    abs_acorr = np.zeros(m_max + 1)
+    opt_m = None
+    for i in range(min(m_max, n - 2) + 1):
+        v1 = eps[i + 1:] @ eps[i + 1:]
+        v2 = eps[:-(i + 1)] @ eps[:-(i + 1)]
+        cross = eps[i:] @ eps[:n - i]
+        acv[i] = cross / n
+        abs_acorr[i] = abs(cross) / np.sqrt(v1 * v2) if v1 * v2 > 0 else 0.0
+        if i >= kn and opt_m is None and np.all(abs_acorr[i - kn:i] < cv):
+            opt_m = i - kn
+    m = 2 * max(opt_m, 1) if opt_m is not None else m_max
+    m = min(m, m_max)
+
+    g = 0.0
+    lr_acv = acv[0]
+    for k in range(1, m + 1):
+        lam = 1.0 if k / m <= 0.5 else 2 * (1 - k / m)
+        g += 2 * lam * k * acv[k]
+        lr_acv += 2 * lam * acv[k]
+    if lr_acv <= 0:
+        return 1.0
+    b = (2 * g ** 2 / (2 * lr_acv ** 2)) ** (1 / 3) * n ** (1 / 3)
+    return float(max(1.0, min(b, b_max)))
+
+
+def _stationary_indices(rng, n: int, block: float) -> np.ndarray:
+    """One stationary-bootstrap resample of positions 0..n-1 (Politis & Romano 1994).
+
+    Blocks start at uniform random positions, have geometric lengths with mean
+    ``block`` and wrap around the end of the sample.
+    """
+    new_block = rng.random(n) < 1.0 / block
+    new_block[0] = True
+    starts = rng.integers(0, n, n)[new_block]
+    block_id = np.cumsum(new_block) - 1
+    first_t = np.flatnonzero(new_block)
+    offset = np.arange(n) - first_t[block_id]
+    return (starts[block_id] + offset) % n
+
+
 def bootstrap_sharpe(returns: np.ndarray, n_samples: int = 10_000,
                      ci: float = 0.95, seed: int = 42,
-                     periods_per_year: float = TRADING_DAYS) -> dict:
+                     periods_per_year: float = TRADING_DAYS,
+                     method: str = "stationary",
+                     block_length: float | None = None) -> dict:
     """Percentile bootstrap confidence interval for the annualized Sharpe ratio.
 
-    Resamples bars i.i.d. with replacement, so it ignores autocorrelation and
-    volatility clustering; treat the interval as approximate for strongly
-    serially dependent returns. Pass net-of-cost returns.
+    ``method="stationary"`` (default) resamples blocks of consecutive bars
+    with geometric lengths (Politis & Romano 1994), preserving
+    autocorrelation and volatility clustering that an i.i.d. resample
+    destroys. The mean block length is ``block_length`` or, by default,
+    :func:`optimal_block_length` of the squared demeaned returns or of the
+    returns, whichever shows more dependence (the Sharpe ratio depends on
+    both the mean and the variance). ``method="iid"`` resamples single bars,
+    as v0.1.x did. Pass net-of-cost returns.
     """
     returns = np.asarray(returns, dtype=np.float64)
     n = len(returns)
     if n < 2:
         raise ValueError("need at least 2 returns for a bootstrap CI")
+    if method not in ("stationary", "iid"):
+        raise ValueError("method must be 'stationary' or 'iid'")
     rng = np.random.default_rng(seed)
+
+    if method == "iid":
+        block = 1.0
+    elif block_length is not None:
+        block = float(block_length)
+        if block < 1:
+            raise ValueError("block_length must be >= 1")
+    else:
+        demeaned = returns - returns.mean()
+        block = max(optimal_block_length(returns),
+                    optimal_block_length(demeaned ** 2))
 
     sharpes = np.empty(n_samples)
     for i in range(n_samples):
-        sample = rng.choice(returns, size=n, replace=True)
+        if block <= 1.0:
+            sample = returns[rng.integers(0, n, n)]
+        else:
+            sample = returns[_stationary_indices(rng, n, block)]
         sharpes[i] = sharpe(sample, periods_per_year=periods_per_year)
 
     alpha = (1 - ci) / 2
@@ -101,6 +184,8 @@ def bootstrap_sharpe(returns: np.ndarray, n_samples: int = 10_000,
         "ci_lower": round(lo, 4),
         "ci_upper": round(hi, 4),
         "ci_includes_zero": lo <= 0 <= hi,
+        "method": method,
+        "block_length": round(block, 2),
         "distribution": sharpes,
     }
 
@@ -243,6 +328,57 @@ def deflated_sharpe_from_returns(returns: np.ndarray, n_trials: int = 1,
     return out
 
 
+def pbo_from_trials(
+    strategy_fn,
+    prices: np.ndarray,
+    trial_params: list[dict],
+    selected: int | None = None,
+    pbo_splits: int = 10,
+    backtest_kwargs: dict | None = None,
+) -> dict:
+    """PBO and deflated Sharpe over the parameter sets you actually tried.
+
+    This is the real CSCV PBO of a search (Bailey et al. 2017): every entry
+    of ``trial_params`` is backtested with ``backtest_kwargs``, and the
+    resulting net returns form the trials matrix. The deflated Sharpe of the
+    selected trial (``selected``, default the best full-sample Sharpe) is
+    corrected for ``len(trial_params)`` trials using the dispersion of
+    their Sharpe ratios.
+    """
+    from backtester_mcp.engine import backtest
+
+    if len(trial_params) < 2:
+        raise ValueError("need at least 2 trial parameter sets")
+    kw = dict(backtest_kwargs or {})
+    ppy = kw.get("periods_per_year", TRADING_DAYS)
+    prices = np.asarray(prices, dtype=np.float64)
+    rets = []
+    for params in trial_params:
+        signals = strategy_fn(prices, **params)
+        rets.append(backtest(prices, signals, **kw).returns[1:])
+    trial_sharpes = np.array([sharpe(r, periods_per_year=ppy) for r in rets])
+    if selected is None:
+        selected = int(np.argmax(trial_sharpes))
+
+    matrix = np.column_stack(rets)
+    splits = min(pbo_splits, len(matrix) // 2)
+    pbo_out = pbo(matrix, n_splits=splits)
+    dsr = deflated_sharpe_from_returns(
+        rets[selected], n_trials=len(trial_params),
+        trial_sharpes=trial_sharpes, periods_per_year=ppy,
+    )
+    return {
+        "pbo": pbo_out["pbo"],
+        "n_combinations": pbo_out["n_combinations"],
+        "n_splits": pbo_out["n_splits"],
+        "n_trials": len(trial_params),
+        "selected": selected,
+        "selected_params": trial_params[selected],
+        "trial_sharpes": [round(float(x), 4) for x in trial_sharpes],
+        "deflated_sharpe": dsr,
+    }
+
+
 def perturbation_pbo(
     strategy_fn,
     prices: np.ndarray,
@@ -253,6 +389,7 @@ def perturbation_pbo(
     seed: int = 42,
     fees: float = 0.001,
     slippage: float = 0.0005,
+    backtest_kwargs: dict | None = None,
 ) -> dict:
     """CSCV PBO over randomly jittered variants of a single parameterization.
 
@@ -260,7 +397,9 @@ def perturbation_pbo(
     process: the variants are drawn around the chosen parameters rather than
     being the trials you really searched. Variants are backtested net of
     ``fees`` and ``slippage``. For the PBO of a real search, pass its
-    returns matrix to :func:`pbo` (``optimize`` does this automatically).
+    returns matrix to :func:`pbo`, or use :func:`pbo_from_trials` with the
+    parameter sets you tried (``optimize`` does this automatically).
+    ``backtest_kwargs`` are passed to every backtest (execution, costs...).
     """
     from backtester_mcp.engine import backtest
 
@@ -280,7 +419,8 @@ def perturbation_pbo(
             param_ranges[k].append(perturbed)
 
         signals = strategy_fn(prices, **variant)
-        result = backtest(prices, signals, fees=fees, slippage=slippage)
+        kw = {"fees": fees, "slippage": slippage, **(backtest_kwargs or {})}
+        result = backtest(prices, signals, **kw)
         all_returns.append(result.returns[1:].copy())
 
     min_len = min(len(r) for r in all_returns)
@@ -312,6 +452,7 @@ def walk_forward(
     n_trials: int = 30,
     seed: int = 42,
     periods_per_year: float = TRADING_DAYS,
+    backtest_kwargs: dict | None = None,
 ) -> dict:
     """Anchored (expanding-window) walk-forward optimization with an Optuna inner loop.
 
@@ -323,7 +464,11 @@ def walk_forward(
     strategy is causal (signal i uses prices up to i only).
 
     ``train_pct`` is unused and kept only for backward compatibility.
+    ``backtest_kwargs`` (execution, costs, per-bar arrays such as
+    ``open_prices``/``volume``, which are sliced to each window) are passed
+    to every backtest.
     """
+    from backtester_mcp.engine import slice_backtest_kwargs
     import optuna
     from backtester_mcp.engine import backtest
 
@@ -341,14 +486,16 @@ def walk_forward(
         test_start = train_end
         test_end = min(test_start + seg_size, n)
 
+        train_kw = slice_backtest_kwargs(backtest_kwargs, slice(0, train_end))
+        test_kw = slice_backtest_kwargs(backtest_kwargs, slice(test_start, test_end))
+        test_kw["periods_per_year"] = periods_per_year
         best_params = _wf_optimize(
             strategy_fn, prices[:train_end], param_space,
-            metric, n_trials, seed + i,
+            metric, n_trials, seed + i, train_kw,
         )
         signals = np.asarray(strategy_fn(prices[:test_end], **best_params),
                              dtype=np.float64)[test_start:test_end]
-        result = backtest(prices[test_start:test_end], signals,
-                          periods_per_year=periods_per_year)
+        result = backtest(prices[test_start:test_end], signals, **test_kw)
         oos_returns.append(result.returns[1:])
 
         windows.append({
@@ -373,7 +520,8 @@ def walk_forward(
     }
 
 
-def _wf_optimize(strategy_fn, prices, param_space, metric, n_trials, seed):
+def _wf_optimize(strategy_fn, prices, param_space, metric, n_trials, seed,
+                 backtest_kwargs=None):
     """Single-window Optuna optimization (internal helper)."""
     import optuna
     from backtester_mcp.engine import backtest
@@ -388,7 +536,7 @@ def _wf_optimize(strategy_fn, prices, param_space, metric, n_trials, seed):
             else:
                 params[name] = trial.suggest_float(name, float(lo), float(hi))
         signals = strategy_fn(prices, **params)
-        result = backtest(prices, signals)
+        result = backtest(prices, signals, **(backtest_kwargs or {}))
         return result.metrics[metric]
 
     sampler = optuna.samplers.TPESampler(seed=seed)

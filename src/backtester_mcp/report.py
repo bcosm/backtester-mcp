@@ -180,7 +180,9 @@ def generate_report(
         pbo_section = f"""
         <h2>Overfitting Analysis (PBO)</h2>
         <p>PBO Score: <strong>{pbo_result['pbo']:.4f}</strong>
-        ({pbo_result.get('n_combinations', '?')} combinations tested)</p>
+        ({pbo_result.get('n_combinations', '?')} combinations tested;
+        {'CSCV over the trial parameter sets' if pbo_result.get('method') == 'cscv_over_trial_params'
+         else 'perturbation heuristic around the chosen parameters'})</p>
         <p>{'&#9888; High probability of overfitting' if pbo_result['pbo'] > 0.5
            else '&#10004; Low overfitting risk'}</p>
         """
@@ -190,7 +192,9 @@ def generate_report(
         bootstrap_section = f"""
         <h2>Bootstrap Sharpe</h2>
         <p>Point estimate: {bootstrap_result['sharpe']:.4f}</p>
-        <p>95% CI: [{bootstrap_result['ci_lower']:.4f}, {bootstrap_result['ci_upper']:.4f}]</p>
+        <p>95% CI: [{bootstrap_result['ci_lower']:.4f}, {bootstrap_result['ci_upper']:.4f}]
+        ({bootstrap_result.get('method', 'iid')} bootstrap,
+        mean block {bootstrap_result.get('block_length', 1):g} bars)</p>
         <p>{'&#9888; CI includes zero' if bootstrap_result['ci_includes_zero']
            else '&#10004; Statistically significant'}</p>
         """

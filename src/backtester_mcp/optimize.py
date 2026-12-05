@@ -21,6 +21,7 @@ def optimize(
     pbo_splits: int = 16,
     seed: int = 42,
     periods_per_year: float = TRADING_DAYS,
+    backtest_kwargs: dict | None = None,
 ) -> dict:
     """Optimize strategy parameters via Bayesian search.
 
@@ -32,8 +33,10 @@ def optimize(
     trials' Sharpe ratios, and (if ``check_pbo``) the CSCV PBO across trials.
     Optuna trials are correlated, so ``n_trials`` overstates the number of
     independent trials and the DSR errs on the conservative side. The PBO
-    and DSR are computed on net-of-cost returns.
+    and DSR are computed on net-of-cost returns. ``backtest_kwargs``
+    (execution, costs) are passed to every backtest.
     """
+    bt_kw = {**(backtest_kwargs or {}), "periods_per_year": periods_per_year}
     # collect returns from each trial for PBO
     trial_returns = []
     trial_params = []
@@ -47,7 +50,7 @@ def optimize(
                 params[name] = trial.suggest_float(name, float(lo), float(hi))
 
         signals = strategy_fn(prices, **params)
-        result = backtest(prices, signals, periods_per_year=periods_per_year)
+        result = backtest(prices, signals, **bt_kw)
         trial_returns.append(result.returns[1:].copy())
         trial_params.append(params)
         return result.metrics[metric]
@@ -72,6 +75,8 @@ def optimize(
         trial_sharpes=trial_sharpes, periods_per_year=periods_per_year,
     )
     out["deflated_sharpe"] = dsr
+    out["trial_params"] = trial_params
+    out["trial_sharpes"] = [round(float(x), 4) for x in trial_sharpes]
 
     if check_pbo and len(trial_returns) >= 2:
         min_len = min(len(r) for r in trial_returns)
