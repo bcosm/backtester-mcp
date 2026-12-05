@@ -10,8 +10,11 @@ jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        # the MCP server supports both SDK majors; test each
+        mcp: ["mcp<2", "mcp>=2,<3"]
 
     steps:
       - uses: actions/checkout@v4
@@ -22,7 +25,29 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: pip install -e ".[all]"
+        run: pip install -e ".[all]" "${{ matrix.mcp }}"
+
+      - name: Show resolved versions
+        run: pip list | grep -i -E "^(mcp|numpy|numba|scipy|pandas) "
 
       - name: Run tests
         run: pytest tests/ -v --tb=short
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build and check distributions
+        run: |
+          pip install build twine
+          python -m build
+          twine check --strict dist/*
+      - name: Smoke-test the wheel in a clean venv
+        run: |
+          python -m venv /tmp/smoke
+          /tmp/smoke/bin/pip install "$(ls dist/*.whl)[mcp]"
+          cd /tmp && /tmp/smoke/bin/python -c "import backtester_mcp, numpy as np; r = backtester_mcp.backtest(100 * np.cumprod(1 + np.full(300, 0.001)), np.ones(300)); print(backtester_mcp.__version__, r.metrics['sharpe'])"
+          /tmp/smoke/bin/backtester-mcp --help

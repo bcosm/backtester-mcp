@@ -57,7 +57,7 @@ if __name__ == "__main__":
     print("Bootstrap Sharpe CI for momentum:")
     signals = make_momentum_signals(prices)
     r = backtest(prices, signals)
-    bs = bootstrap_sharpe(r.returns)
+    bs = bootstrap_sharpe(r.returns[1:])  # returns[0] is a placeholder
     print(f"  Sharpe: {bs['sharpe']:.4f}")
     print(f"  95% CI: [{bs['ci_lower']:.4f}, {bs['ci_upper']:.4f}]")
     print(f"  CI includes zero: {bs['ci_includes_zero']}")

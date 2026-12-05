@@ -4,12 +4,25 @@ build-backend = "hatchling.build"
 
 [project]
 name = "backtester-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "Local-first backtesting engine with built-in overfitting detection"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 authors = [{ name = "Baz Cosmopoulos", email = "bcosm@umich.edu" }]
 readme = "README.md"
+keywords = ["backtesting", "quant", "deflated-sharpe", "backtest-overfitting", "mcp"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
 dependencies = [
     "numpy>=1.24",
     "numba>=0.57",
@@ -25,6 +38,11 @@ dependencies = [
 mcp = ["mcp>=1.2,<3"]
 dev = ["pytest>=7.0"]
 all = ["backtester-mcp[mcp,dev]"]
+
+[project.urls]
+Homepage = "https://github.com/bcosm/backtester-mcp"
+Issues = "https://github.com/bcosm/backtester-mcp/issues"
+Changelog = "https://github.com/bcosm/backtester-mcp/blob/master/CHANGELOG.md"
 
 [project.scripts]
 backtester-mcp = "backtester_mcp.cli:main"

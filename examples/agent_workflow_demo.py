@@ -4,7 +4,8 @@ This file documents how an AI agent uses backtester-mcp to validate
 a trading strategy. Each step shows the MCP tool call and expected
 response structure.
 
-Run this file to see the workflow printed:
+The outputs shown are abridged and illustrative; run the tools for real
+values. Run this file to see the workflow printed:
     python examples/agent_workflow_demo.py
 """
 
@@ -38,25 +39,29 @@ An AI agent validates a trading strategy through these steps:
    Tool: backtest_strategy
    Input: {"strategy_code": "...", "data_path": "datasets/spy_daily.parquet",
            "fill_mode": "estimated"}
-   Output: {"metrics": {"sharpe": 0.28, "total_return": 0.16, ...}}
+   Output: {"metrics": {"sharpe": 0.14, "total_return": 0.12, ...},
+            "periods_per_year": 252.0}
 
 5. VALIDATE (full pipeline)
    Tool: validate_strategy
    Input: {"strategy_code": "...", "data_path": "...",
-           "params": {"fast_period": 10, "slow_period": 50}}
+           "params": {"fast_period": 10, "slow_period": 50},
+           "n_trials": 20}      # how many variants the agent has tried so far
    Output: {"verdict": "caution",
-            "reasons": ["bootstrap CI includes zero"],
+            "reasons": ["bootstrap CI includes zero", "DSR p-value=0.9258", ...],
             "metrics": {...},
-            "bootstrap_sharpe": {"sharpe": 0.28, "ci_lower": -0.31, ...},
-            "pbo": {"pbo": 0.36, ...},
+            "bootstrap_sharpe": {"sharpe": 0.14, "ci_lower": -0.45, ...},
+            "deflated_sharpe": {"dsr": 0.07, "p_value": 0.93, "n_trials": 20, ...},
+            "pbo": {"pbo": 0.84, ...},
             "scenarios": {"optimistic": {...}, "base": {...}, ...}}
 
 6. OPTIMIZE
    Tool: optimize_parameters
    Input: {"strategy_code": "...", "data_path": "...",
            "param_space": {"fast_period": [5, 30], "slow_period": [20, 100]}}
-   Output: {"best_params": {"fast_period": 12, "slow_period": 45},
-            "best_metric": 0.42, "pbo": 0.48}
+   Output: {"best_params": {"fast_period": 5, "slow_period": 118},
+            "best_metric": ..., "pbo": 0.27,
+            "deflated_sharpe": {"p_value": 0.29, "n_strategies": 100, ...}}
 
 7. SAVE RUN
    Tool: save_run
@@ -75,7 +80,8 @@ An AI agent validates a trading strategy through these steps:
    Output: {"report_path": "report.html"}
 
 The agent uses the verdict from step 5 to decide whether to trust
-the strategy. A "pass" verdict means all checks cleared. A "caution"
+the strategy. It should pass the running count of variants it has tried as
+n_trials; without it the deflated Sharpe cannot correct for the search. A "pass" verdict means all checks cleared. A "caution"
 verdict lists specific reasons for concern.
 """
     print(workflow)
