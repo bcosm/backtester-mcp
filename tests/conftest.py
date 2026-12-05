@@ -1,8 +1,17 @@
 """Shared test fixtures."""
 
+import os
+import tempfile
+
 import numpy as np
 import pytest
 from pathlib import Path
+
+
+def pytest_configure(config):
+    # keep test runs (and the CLI/MCP subprocesses they spawn, which inherit
+    # the environment) out of the user's real ~/.backtester-mcp registry
+    os.environ["BACKTESTER_MCP_HOME"] = tempfile.mkdtemp(prefix="backtester-mcp-test-")
 
 
 @pytest.fixture

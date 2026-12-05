@@ -77,3 +77,32 @@ def to_arrays(df: pd.DataFrame) -> dict[str, np.ndarray]:
         if col in df.columns:
             out[col] = df[col].to_numpy(dtype=np.float64)
     return out
+
+
+# conventions an estimate is snapped to when it lands within 5% of one
+_ANNUALIZATION_CONVENTIONS = (
+    1, 4, 12, 52, 252, 365, 252 * 6.5, 252 * 24, 365 * 24,
+    252 * 390, 365 * 24 * 60,
+)
+
+
+def infer_periods_per_year(df: pd.DataFrame, default: float = 252.0) -> float:
+    """Estimate bars per year from a DatetimeIndex, for annualizing metrics.
+
+    Counts the bars actually observed per elapsed calendar year, which
+    handles weekends and market hours without any calendar logic (a US
+    equity daily series gives ~252, a 24/7 hourly crypto series ~8760).
+    Estimates within 5% of a common convention are snapped to it. Falls back
+    to ``default`` when the index is not datetime-like or spans no time.
+    """
+    idx = df.index
+    if not isinstance(idx, pd.DatetimeIndex) or len(idx) < 3:
+        return float(default)
+    span_years = (idx.max() - idx.min()).total_seconds() / (365.25 * 86400)
+    if span_years <= 0:
+        return float(default)
+    est = (len(idx) - 1) / span_years
+    for conv in _ANNUALIZATION_CONVENTIONS:
+        if abs(est - conv) / conv < 0.05:
+            return float(conv)
+    return float(round(est))

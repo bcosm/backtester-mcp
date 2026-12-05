@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,8 +12,9 @@ import duckdb
 import numpy as np
 
 
-_DB_DIR = Path.home() / ".backtester-mcp"
-_DB_PATH = _DB_DIR / "registry.duckdb"
+def _db_dir() -> Path:
+    """Store location: $BACKTESTER_MCP_HOME, else ~/.backtester-mcp."""
+    return Path(os.environ.get("BACKTESTER_MCP_HOME") or Path.home() / ".backtester-mcp")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS datasets (
@@ -43,8 +45,9 @@ CREATE TABLE IF NOT EXISTS runs (
 
 
 def _get_db() -> duckdb.DuckDBPyConnection:
-    _DB_DIR.mkdir(parents=True, exist_ok=True)
-    con = duckdb.connect(str(_DB_PATH))
+    db_dir = _db_dir()
+    db_dir.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(str(db_dir / "registry.duckdb"))
     for stmt in _SCHEMA.strip().split(";"):
         stmt = stmt.strip()
         if stmt:
@@ -192,6 +195,8 @@ def profile_dataset(dataset_id: str) -> dict:
                 profile["frequency"] = "weekly_or_longer"
         except Exception:
             pass
+    from backtester_mcp.data import infer_periods_per_year
+    profile["periods_per_year"] = infer_periods_per_year(df)
 
     # missing data
     total_cells = len(df) * len(df.columns)
@@ -211,9 +216,11 @@ def save_run(
     report_path: str = "",
     manifest: dict | None = None,
     git_sha: str = "",
-    engine_version: str = "0.1.0",
+    engine_version: str | None = None,
 ) -> str:
     """Persist a run and return its UUID."""
+    if engine_version is None:
+        from backtester_mcp import __version__ as engine_version
     run_id = str(uuid.uuid4())
     con = _get_db()
     con.execute(

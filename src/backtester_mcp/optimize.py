@@ -3,7 +3,8 @@
 import numpy as np
 import optuna
 from backtester_mcp.engine import backtest
-from backtester_mcp.robustness import pbo
+from backtester_mcp.metrics import TRADING_DAYS, sharpe
+from backtester_mcp.robustness import pbo, deflated_sharpe_from_returns
 
 
 # suppress optuna's verbose logging
@@ -19,11 +20,19 @@ def optimize(
     check_pbo: bool = True,
     pbo_splits: int = 16,
     seed: int = 42,
+    periods_per_year: float = TRADING_DAYS,
 ) -> dict:
     """Optimize strategy parameters via Bayesian search.
 
     strategy_fn: callable(prices, **params) -> signals array
     param_space: {"param_name": (low, high)} — int bounds use int sampling
+
+    Besides the best parameters, reports the deflated Sharpe ratio of the
+    best trial, deflated for all ``n_trials`` using the dispersion of the
+    trials' Sharpe ratios, and (if ``check_pbo``) the CSCV PBO across trials.
+    Optuna trials are correlated, so ``n_trials`` overstates the number of
+    independent trials and the DSR errs on the conservative side. The PBO
+    and DSR are computed on net-of-cost returns.
     """
     # collect returns from each trial for PBO
     trial_returns = []
@@ -38,8 +47,8 @@ def optimize(
                 params[name] = trial.suggest_float(name, float(lo), float(hi))
 
         signals = strategy_fn(prices, **params)
-        result = backtest(prices, signals)
-        trial_returns.append(result.returns.copy())
+        result = backtest(prices, signals, periods_per_year=periods_per_year)
+        trial_returns.append(result.returns[1:].copy())
         trial_params.append(params)
         return result.metrics[metric]
 
@@ -56,6 +65,13 @@ def optimize(
         "metric_name": metric,
         "n_trials": n_trials,
     }
+
+    trial_sharpes = [sharpe(r, periods_per_year=periods_per_year) for r in trial_returns]
+    dsr = deflated_sharpe_from_returns(
+        trial_returns[best_idx], n_trials=len(trial_returns),
+        trial_sharpes=trial_sharpes, periods_per_year=periods_per_year,
+    )
+    out["deflated_sharpe"] = dsr
 
     if check_pbo and len(trial_returns) >= 2:
         min_len = min(len(r) for r in trial_returns)

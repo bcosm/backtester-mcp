@@ -4,17 +4,23 @@ from __future__ import annotations
 import numpy as np
 
 from backtester_mcp.engine import backtest
-from backtester_mcp.metrics import compute_all, sharpe, volatility
+from backtester_mcp.metrics import TRADING_DAYS, compute_all, volatility
 
 
 def backtest_portfolio(
     components: list[dict],
     initial_capital: float = 100_000.0,
+    periods_per_year: float = TRADING_DAYS,
 ) -> dict:
     """Run backtests for each component and combine into a portfolio.
 
     Each component: {"prices": ndarray, "signals": ndarray,
                      "weight": float, "name": str}
+
+    Capital is split by weight at the start and each sleeve then compounds
+    on its own (no rebalancing back to target weights). All components
+    must be aligned bar-for-bar; longer series are truncated to the
+    shortest.
     """
     if not components:
         raise ValueError("need at least one component")
@@ -25,7 +31,8 @@ def backtest_portfolio(
 
     results = []
     for comp in components:
-        r = backtest(comp["prices"], comp["signals"])
+        r = backtest(comp["prices"], comp["signals"],
+                     periods_per_year=periods_per_year)
         results.append(r)
 
     # find common length (all components must cover same period)
@@ -40,7 +47,9 @@ def backtest_portfolio(
     combined_returns = np.diff(combined_equity) / combined_equity[:-1]
     combined_returns = np.concatenate([[0.0], combined_returns])
 
-    portfolio_metrics = compute_all(combined_returns, combined_equity, 0)
+    total_trades = sum(r.metrics["num_trades"] for r in results)
+    portfolio_metrics = compute_all(combined_returns[1:], combined_equity,
+                                    total_trades, periods_per_year)
 
     # per-component metrics
     component_metrics = []
@@ -53,14 +62,15 @@ def backtest_portfolio(
 
     # correlation matrix of component returns
     returns_matrix = np.column_stack([
-        r.returns[:min_len] for r in results
+        r.returns[1:min_len] for r in results
     ])
     corr = np.corrcoef(returns_matrix.T).tolist()
 
     # diversification ratio: sum(w_i * vol_i) / portfolio_vol
-    component_vols = [volatility(r.returns[:min_len]) for r in results]
+    component_vols = [volatility(r.returns[1:min_len], periods_per_year)
+                      for r in results]
     weighted_vol_sum = sum(w * v for w, v in zip(weights, component_vols))
-    port_vol = volatility(combined_returns)
+    port_vol = volatility(combined_returns[1:], periods_per_year)
     div_ratio = weighted_vol_sum / port_vol if port_vol > 0 else 1.0
 
     return {

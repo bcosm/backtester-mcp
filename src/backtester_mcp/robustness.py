@@ -1,92 +1,100 @@
-"""Overfitting detection: PBO, bootstrap Sharpe CI, deflated Sharpe ratio."""
+"""Overfitting detection: PBO, bootstrap Sharpe CI, probabilistic and deflated Sharpe ratio."""
 
 import itertools
 import numpy as np
 from backtester_mcp.metrics import sharpe, TRADING_DAYS
 
+EULER_GAMMA = 0.5772156649015329
 
-def pbo(returns_matrix: np.ndarray, n_splits: int = 16) -> dict:
-    """Probability of Backtest Overfitting via CSCV.
 
-    returns_matrix: (n_periods, n_strategies) array of returns.
-    Each column is a different strategy or parameter set.
+def pbo(returns_matrix: np.ndarray, n_splits: int = 16,
+        max_combinations: int = 500, seed: int = 42) -> dict:
+    """Probability of Backtest Overfitting via CSCV (Bailey, Borwein, Lopez de Prado & Zhu, 2017).
+
+    returns_matrix: (n_periods, n_strategies) array of returns, one column per
+    trial (strategy or parameter set). The rows are cut into ``n_splits``
+    equal blocks (S must be even, so an odd value is rounded down); every
+    choice of S/2 blocks is an in-sample set and its complement the
+    out-of-sample set. For each split the in-sample Sharpe winner gets its
+    out-of-sample relative rank w = rank / (N + 1) (rank 1 = worst) and logit
+    lambda = ln(w / (1 - w)). PBO is the fraction of splits with lambda <= 0,
+    i.e. where the in-sample winner is at or below the out-of-sample median.
+    When there are more than ``max_combinations`` splits a seeded random
+    subset is used.
     """
+    returns_matrix = np.asarray(returns_matrix, dtype=np.float64)
     n_periods, n_strats = returns_matrix.shape
     if n_strats < 2:
         raise ValueError("need at least 2 strategies to compute PBO")
 
+    n_splits = int(n_splits) - int(n_splits) % 2
+    if n_splits < 2:
+        raise ValueError("n_splits must be at least 2")
     block_size = n_periods // n_splits
     if block_size < 2:
         raise ValueError("not enough data for requested n_splits")
 
-    # split into blocks
-    blocks = []
-    for i in range(n_splits):
-        start = i * block_size
-        end = start + block_size
-        blocks.append(returns_matrix[start:end])
+    blocks = [returns_matrix[i * block_size:(i + 1) * block_size]
+              for i in range(n_splits)]
 
     half = n_splits // 2
     combos = list(itertools.combinations(range(n_splits), half))
-
-    # cap combinations to keep runtime sane
-    rng = np.random.default_rng(42)
-    if len(combos) > 500:
-        idx = rng.choice(len(combos), 500, replace=False)
+    rng = np.random.default_rng(seed)
+    if len(combos) > max_combinations:
+        idx = rng.choice(len(combos), max_combinations, replace=False)
         combos = [combos[i] for i in idx]
 
     all_indices = set(range(n_splits))
-    underperform_count = 0
-
     logits = []
-
     for is_indices in combos:
         oos_indices = sorted(all_indices - set(is_indices))
-
         is_returns = np.vstack([blocks[i] for i in is_indices])
         oos_returns = np.vstack([blocks[i] for i in oos_indices])
 
-        # rank strategies by in-sample Sharpe
         is_sharpes = np.array([sharpe(is_returns[:, j]) for j in range(n_strats)])
-        best_is = np.argmax(is_sharpes)
+        best_is = int(np.argmax(is_sharpes))
 
-        # check OOS performance of the IS-best strategy
         oos_sharpes = np.array([sharpe(oos_returns[:, j]) for j in range(n_strats)])
-        oos_rank = np.sum(oos_sharpes >= oos_sharpes[best_is])
+        # ascending rank of the IS winner out of sample (1 = worst, N = best);
+        # ties count against it, which keeps the estimate conservative
+        rank = int(np.sum(oos_sharpes < oos_sharpes[best_is])) + 1
+        w = rank / (n_strats + 1)
+        logits.append(np.log(w / (1 - w)))
 
-        # relative rank (1 = best, n_strats = worst)
-        w = oos_rank / n_strats
-
-        if w > 0.5:
-            underperform_count += 1
-
-        # logit for distribution — clamp to avoid log(0)
-        w_clamped = np.clip(w, 0.01, 0.99)
-        logits.append(np.log(w_clamped / (1 - w_clamped)))
-
-    pbo_score = underperform_count / len(combos)
+    logits = np.array(logits)
+    pbo_score = float(np.mean(logits <= 0))
     return {
         "pbo": round(pbo_score, 4),
         "n_combinations": len(combos),
-        "logits": np.array(logits),
+        "n_splits": n_splits,
+        "logits": logits,
     }
 
 
 def bootstrap_sharpe(returns: np.ndarray, n_samples: int = 10_000,
-                     ci: float = 0.95, seed: int = 42) -> dict:
-    """Bootstrap confidence interval for the Sharpe ratio."""
-    rng = np.random.default_rng(seed)
+                     ci: float = 0.95, seed: int = 42,
+                     periods_per_year: float = TRADING_DAYS) -> dict:
+    """Percentile bootstrap confidence interval for the annualized Sharpe ratio.
+
+    Resamples bars i.i.d. with replacement, so it ignores autocorrelation and
+    volatility clustering; treat the interval as approximate for strongly
+    serially dependent returns. Pass net-of-cost returns.
+    """
+    returns = np.asarray(returns, dtype=np.float64)
     n = len(returns)
+    if n < 2:
+        raise ValueError("need at least 2 returns for a bootstrap CI")
+    rng = np.random.default_rng(seed)
 
     sharpes = np.empty(n_samples)
     for i in range(n_samples):
         sample = rng.choice(returns, size=n, replace=True)
-        sharpes[i] = sharpe(sample)
+        sharpes[i] = sharpe(sample, periods_per_year=periods_per_year)
 
     alpha = (1 - ci) / 2
     lo = float(np.percentile(sharpes, alpha * 100))
     hi = float(np.percentile(sharpes, (1 - alpha) * 100))
-    point = sharpe(returns)
+    point = sharpe(returns, periods_per_year=periods_per_year)
 
     return {
         "sharpe": round(point, 4),
@@ -97,49 +105,142 @@ def bootstrap_sharpe(returns: np.ndarray, n_samples: int = 10_000,
     }
 
 
-def deflated_sharpe(observed_sharpe: float, n_returns: int,
-                    n_strategies: int, skew: float = 0.0,
-                    kurtosis: float = 3.0) -> dict:
-    """Deflated Sharpe Ratio — accounts for multiple testing.
+def expected_max_sharpe(n_trials: int) -> float:
+    """E[max of n_trials i.i.d. standard normals], in units of the trial Sharpe std.
 
-    From Lopez de Prado (2014). Tests whether the observed Sharpe is
-    significantly above what you'd expect from the best of n_strategies
-    independent trials on white noise.
-
-    Note: DSR and bootstrap CI measure different things. Bootstrap CI
-    checks whether the Sharpe is distinguishable from zero given sampling
-    noise. DSR checks whether the Sharpe survives correction for how many
-    strategies were tried. It is possible for CI to include zero (uncertain
-    point estimate) while DSR shows significance (or vice versa).
+    The approximation (1 - g) * Z^-1(1 - 1/N) + g * Z^-1(1 - 1/(N e)) used by
+    Bailey & Lopez de Prado (2014), with g the Euler-Mascheroni constant.
+    Returns 0 for a single trial.
     """
     from scipy import stats
 
-    if n_strategies <= 1:
-        # single strategy: reduces to a simple t-test of the Sharpe ratio
-        e_max = 0.0
-    else:
-        # expected max Sharpe under null (Euler-Mascheroni approximation)
-        gamma = 0.5772156649
-        e_max = ((1 - gamma) * stats.norm.ppf(1 - 1 / n_strategies)
-                 + gamma * stats.norm.ppf(1 - 1 / (n_strategies * np.e)))
+    if n_trials <= 1:
+        return 0.0
+    return float((1 - EULER_GAMMA) * stats.norm.ppf(1 - 1 / n_trials)
+                 + EULER_GAMMA * stats.norm.ppf(1 - 1 / (n_trials * np.e)))
 
-    # standard error of Sharpe estimator with higher moments
-    se = np.sqrt(
-        (1 - skew * observed_sharpe + (kurtosis - 1) / 4 * observed_sharpe**2)
-        / (n_returns - 1)
-    )
 
-    if se == 0:
-        return {"dsr": 0.0, "p_value": 1.0}
+def probabilistic_sharpe(observed_sharpe: float, benchmark_sharpe: float,
+                         n_returns: int, skew: float = 0.0,
+                         kurtosis: float = 3.0) -> float:
+    """Probabilistic Sharpe Ratio, Prob[true SR > benchmark] (Bailey & Lopez de Prado, 2012).
 
-    test_stat = (observed_sharpe - e_max) / se
-    p_value = stats.norm.cdf(test_stat)
+    Both Sharpe ratios are per bar (not annualized), ``n_returns`` is the
+    number of bars T and ``kurtosis`` is the non-excess (Pearson) kurtosis
+    (3 for a normal distribution). The standard error follows Mertens (2002):
+    sqrt((1 - skew*SR + (kurtosis - 1)/4 * SR^2) / (T - 1)).
+    """
+    from scipy import stats
+
+    if n_returns < 2:
+        raise ValueError("need at least 2 returns")
+    var = 1 - skew * observed_sharpe + (kurtosis - 1) / 4 * observed_sharpe ** 2
+    # Pearson's inequality (kurtosis >= skew^2 + 1) keeps this positive for
+    # real data; the floor only guards degenerate inputs
+    var = max(var, 1e-12)
+    z = (observed_sharpe - benchmark_sharpe) * np.sqrt(n_returns - 1) / np.sqrt(var)
+    return float(stats.norm.cdf(z))
+
+
+def deflated_sharpe(observed_sharpe: float, n_returns: int,
+                    n_strategies: int, skew: float = 0.0,
+                    kurtosis: float = 3.0,
+                    sharpe_variance: float | None = None) -> dict:
+    """Deflated Sharpe Ratio (Bailey & Lopez de Prado, 2014).
+
+    DSR = PSR(SR0), the probability that the true Sharpe exceeds the Sharpe
+    you would expect from the best of ``n_strategies`` zero-skill trials:
+
+        SR0 = sqrt(sharpe_variance) * E[max of n_strategies standard normals]
+
+    Units matter. ``observed_sharpe`` must be the per-bar (non-annualized)
+    Sharpe of the selected strategy and ``n_returns`` the number of bars; an
+    annualized Sharpe here inflates the test statistic by sqrt(periods per
+    year). ``skew`` and ``kurtosis`` (non-excess) are those of the selected
+    strategy's returns. ``sharpe_variance`` is the variance of the per-bar
+    Sharpe ratios across all trials; when it is unknown the null value
+    1 / (n_returns - 1) (the sampling variance of a zero Sharpe) is used.
+    ``n_strategies`` should be the number of *independent* trials; correlated
+    trials overstate it, which makes the test conservative.
+
+    With a single trial SR0 = 0 and DSR is the PSR against zero, a one-sided
+    test of a positive Sharpe that allows for non-normal returns.
+
+    Returns ``dsr`` (the probability, as defined in the paper),
+    ``p_value`` = 1 - dsr, ``z_score`` and ``expected_max_sharpe`` (SR0, per bar).
+    Before v0.1.1 ``dsr`` held the z-score.
+    """
+    from scipy import stats
+
+    if n_returns < 2:
+        raise ValueError("need at least 2 returns")
+    n_strategies = max(int(n_strategies), 1)
+    if sharpe_variance is None:
+        sharpe_variance = 1.0 / (n_returns - 1)
+    if sharpe_variance < 0:
+        raise ValueError("sharpe_variance must be non-negative")
+
+    sr0 = float(np.sqrt(sharpe_variance) * expected_max_sharpe(n_strategies))
+    psr = probabilistic_sharpe(observed_sharpe, sr0, n_returns, skew, kurtosis)
+    z = float(stats.norm.ppf(psr)) if 0 < psr < 1 else (
+        float("inf") if psr >= 1 else float("-inf"))
 
     return {
-        "dsr": round(float(test_stat), 4),
-        "p_value": round(float(1 - p_value), 4),
-        "expected_max_sharpe": round(float(e_max), 4),
+        "dsr": round(psr, 4),
+        "p_value": round(1 - psr, 4),
+        "z_score": round(z, 4),
+        "expected_max_sharpe": round(sr0, 6),
+        "n_strategies": n_strategies,
     }
+
+
+def deflated_sharpe_from_returns(returns: np.ndarray, n_trials: int = 1,
+                                 trial_sharpes: np.ndarray | None = None,
+                                 periods_per_year: float = TRADING_DAYS) -> dict:
+    """Deflated Sharpe ratio computed directly from a net-of-cost return series.
+
+    Derives the per-bar Sharpe, T, skewness and (non-excess) kurtosis from
+    ``returns``. ``trial_sharpes`` are the *annualized* Sharpe ratios of every
+    trial (the selected one included), in the same ``periods_per_year`` units;
+    they set the across-trial variance and, if longer than ``n_trials``, the
+    trial count. Output adds annualized views of the observed Sharpe and
+    the expected-maximum benchmark.
+    """
+    from scipy import stats
+
+    r = np.asarray(returns, dtype=np.float64)
+    if len(r) < 2:
+        raise ValueError("need at least 2 returns")
+    sr = sharpe(r, periods_per_year=1)
+    if np.std(r) == 0:
+        skew, kurt = 0.0, 3.0
+    else:
+        skew = float(stats.skew(r))
+        kurt = float(stats.kurtosis(r, fisher=False))
+
+    variance = None
+    if trial_sharpes is not None:
+        ts = np.asarray(trial_sharpes, dtype=np.float64) / np.sqrt(periods_per_year)
+        n_trials = max(int(n_trials), len(ts))
+        if len(ts) >= 2:
+            variance = float(np.var(ts, ddof=1))
+
+    out = deflated_sharpe(sr, len(r), n_trials, skew=skew, kurtosis=kurt,
+                          sharpe_variance=variance)
+    ann = np.sqrt(periods_per_year)
+    out.update({
+        "sharpe_per_bar": round(sr, 6),
+        "sharpe_annualized": round(sr * ann, 4),
+        "expected_max_sharpe_annualized": round(out["expected_max_sharpe"] * ann, 4),
+        "trial_sharpe_variance": round(
+            variance if variance is not None else 1.0 / (len(r) - 1), 8),
+        "trial_sharpe_variance_source": "trials" if variance is not None
+        else "null_approximation",
+        "n_returns": len(r),
+        "skew": round(skew, 4),
+        "kurtosis": round(kurt, 4),
+    })
+    return out
 
 
 def perturbation_pbo(
@@ -150,8 +251,17 @@ def perturbation_pbo(
     jitter: float = 0.2,
     pbo_splits: int = 10,
     seed: int = 42,
+    fees: float = 0.001,
+    slippage: float = 0.0005,
 ) -> dict:
-    """PBO over jittered variants of a single parameterization."""
+    """CSCV PBO over randomly jittered variants of a single parameterization.
+
+    A heuristic for parameter fragility, not the PBO of your actual research
+    process: the variants are drawn around the chosen parameters rather than
+    being the trials you really searched. Variants are backtested net of
+    ``fees`` and ``slippage``. For the PBO of a real search, pass its
+    returns matrix to :func:`pbo` (``optimize`` does this automatically).
+    """
     from backtester_mcp.engine import backtest
 
     rng = np.random.default_rng(seed)
@@ -170,8 +280,8 @@ def perturbation_pbo(
             param_ranges[k].append(perturbed)
 
         signals = strategy_fn(prices, **variant)
-        result = backtest(prices, signals)
-        all_returns.append(result.returns.copy())
+        result = backtest(prices, signals, fees=fees, slippage=slippage)
+        all_returns.append(result.returns[1:].copy())
 
     min_len = min(len(r) for r in all_returns)
     if min_len < pbo_splits * 2:
@@ -187,6 +297,7 @@ def perturbation_pbo(
         "pbo": pbo_result["pbo"],
         "n_variants": n_variants,
         "n_combinations": pbo_result["n_combinations"],
+        "n_splits": pbo_result["n_splits"],
         "param_ranges": ranges,
     }
 
@@ -200,8 +311,19 @@ def walk_forward(
     metric: str = "sharpe",
     n_trials: int = 30,
     seed: int = 42,
+    periods_per_year: float = TRADING_DAYS,
 ) -> dict:
-    """Rolling walk-forward optimization with Optuna inner loop."""
+    """Anchored (expanding-window) walk-forward optimization with an Optuna inner loop.
+
+    The series is cut into ``n_windows + 1`` equal segments. Window k optimizes
+    on every bar before segment k + 1 and is scored on segment k + 1 alone, so
+    test bars are never seen by the optimizer. Signals for a test segment are
+    generated from the full history up to its last bar and then sliced, so
+    indicator warm-up does not eat into the test window; this assumes the
+    strategy is causal (signal i uses prices up to i only).
+
+    ``train_pct`` is unused and kept only for backward compatibility.
+    """
     import optuna
     from backtester_mcp.engine import backtest
 
@@ -213,6 +335,7 @@ def walk_forward(
         raise ValueError("not enough data for requested n_windows")
 
     windows = []
+    oos_returns = []
     for i in range(n_windows):
         train_end = (i + 1) * seg_size
         test_start = train_end
@@ -222,8 +345,11 @@ def walk_forward(
             strategy_fn, prices[:train_end], param_space,
             metric, n_trials, seed + i,
         )
-        signals = strategy_fn(prices[test_start:test_end], **best_params)
-        result = backtest(prices[test_start:test_end], signals)
+        signals = np.asarray(strategy_fn(prices[:test_end], **best_params),
+                             dtype=np.float64)[test_start:test_end]
+        result = backtest(prices[test_start:test_end], signals,
+                          periods_per_year=periods_per_year)
+        oos_returns.append(result.returns[1:])
 
         windows.append({
             "train_start": 0,
@@ -237,10 +363,12 @@ def walk_forward(
     oos_sharpes = [w["oos_metrics"]["sharpe"] for w in windows]
     stability = sum(1 for s in oos_sharpes if s > 0) / len(oos_sharpes)
     agg_sharpe = float(np.mean(oos_sharpes))
+    pooled = sharpe(np.concatenate(oos_returns), periods_per_year=periods_per_year)
 
     return {
         "windows": windows,
         "aggregate_oos_sharpe": round(agg_sharpe, 4),
+        "pooled_oos_sharpe": round(pooled, 4),
         "stability_score": round(stability, 4),
     }
 

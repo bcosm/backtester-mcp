@@ -53,9 +53,11 @@ def _drawdown_svg(equity: np.ndarray, width: int = 800, height: int = 120) -> st
     )
 
 
-def _monthly_heatmap(returns: np.ndarray, dates=None) -> str:
+def _monthly_heatmap(returns: np.ndarray, dates=None,
+                     periods_per_year: float = TRADING_DAYS) -> str:
     n = len(returns)
-    block = 21
+    # bars per (approximate) month: 21 for daily equities, 730 for hourly 24/7
+    block = max(1, int(round(periods_per_year / 12)))
     months = n // block
     if months < 1:
         return "<p>Not enough data for monthly heatmap.</p>"
@@ -131,7 +133,8 @@ def _scenario_table(scenarios: dict) -> str:
 def _walk_forward_section(wf: dict) -> str:
     html = f"""
     <h2>Walk-Forward Validation</h2>
-    <p>Aggregate OOS Sharpe: <strong>{wf['aggregate_oos_sharpe']:.4f}</strong></p>
+    <p>Mean OOS Sharpe across windows: <strong>{wf['aggregate_oos_sharpe']:.4f}</strong>
+    | Pooled OOS Sharpe: <strong>{wf.get('pooled_oos_sharpe', float('nan')):.4f}</strong></p>
     <p>Stability: <strong>{wf['stability_score']:.0%}</strong>
     ({sum(1 for w in wf['windows'] if w['oos_metrics']['sharpe'] > 0)}/{len(wf['windows'])} windows positive)</p>
     <table style="border-collapse:collapse;width:100%;max-width:600px">
@@ -158,12 +161,18 @@ def generate_report(
     bootstrap_result: dict = None,
     walk_forward_result: dict = None,
     scenarios: dict = None,
+    periods_per_year: float = TRADING_DAYS,
+    deflated_sharpe_result: dict = None,
 ) -> str:
-    """Generate a self-contained HTML report string."""
+    """Generate a self-contained HTML report string.
 
+    Pass empty ``equity``/``returns`` arrays to omit the charts.
+    """
+    equity = np.asarray(equity, dtype=np.float64)
+    returns = np.asarray(returns, dtype=np.float64)
     equity_chart = _equity_svg(equity)
-    dd_chart = _drawdown_svg(equity)
-    heatmap = _monthly_heatmap(returns)
+    dd_chart = _drawdown_svg(equity) if len(equity) else ""
+    heatmap = _monthly_heatmap(returns, periods_per_year=periods_per_year)
     metrics_html = _metrics_table(metrics)
 
     pbo_section = ""
@@ -184,6 +193,15 @@ def generate_report(
         <p>95% CI: [{bootstrap_result['ci_lower']:.4f}, {bootstrap_result['ci_upper']:.4f}]</p>
         <p>{'&#9888; CI includes zero' if bootstrap_result['ci_includes_zero']
            else '&#10004; Statistically significant'}</p>
+        """
+
+    if deflated_sharpe_result:
+        d = deflated_sharpe_result
+        bootstrap_section += f"""
+        <h2>Deflated Sharpe Ratio</h2>
+        <p>DSR (probability true Sharpe exceeds the multiple-testing benchmark):
+        <strong>{d['dsr']:.4f}</strong> (p-value {d['p_value']:.4f},
+        {d.get('n_strategies', 1)} trial(s))</p>
         """
 
     wf_section = ""
@@ -245,5 +263,5 @@ def generate_report(
 
 
 def save_report(html: str, path: str) -> None:
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         f.write(html)
